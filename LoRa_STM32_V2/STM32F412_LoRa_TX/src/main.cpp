@@ -44,6 +44,8 @@ static ecg::HrvStats    ecgHrv;
 static int16_t  ecgRing[LORA_FAST_SAMPLES] = {0};
 static uint16_t ecgRingHead     = 0;
 static uint8_t  ecgDecimCnt     = 0;
+static float    ecgDecimSum     = 0.0f;
+static float    ecgDecimPrev    = 0.0f;
 static uint32_t ecgLastBeatMs   = 0;
 static uint16_t realHrX10       = 0;
 static uint16_t realRrMs        = 0;
@@ -144,10 +146,15 @@ static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) 
     float afterNotch = 0.0f;
     float filtered   = ecgPre.step(xMv, &afterNotch);
 
-    // Giam tan 5:1 (500 Hz -> 100 Hz) luu vao ring buffer 96 mau (~0.96 s)
+    // Giam tan 5:1 (500 Hz -> 100 Hz) co loc trung binh 5 mau (anti-aliasing) + comb 50Hz
+    ecgDecimSum += filtered;
     if (++ecgDecimCnt >= 5U) {
-      ecgDecimCnt = 0;
-      float scaled = filtered * 2.0f;
+      float avg5   = ecgDecimSum * 0.2f;
+      float clean  = 0.5f * (avg5 + ecgDecimPrev); // Triet not du am 50Hz tai fs_out/2
+      ecgDecimPrev = avg5;
+      ecgDecimSum  = 0.0f;
+      ecgDecimCnt  = 0;
+      float scaled = clean * 2.0f;
       if (scaled > 32000.0f) scaled = 32000.0f;
       if (scaled < -32000.0f) scaled = -32000.0f;
       ecgRing[ecgRingHead] = (int16_t)scaled;

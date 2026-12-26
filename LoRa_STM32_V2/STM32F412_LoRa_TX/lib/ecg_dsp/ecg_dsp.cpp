@@ -5,9 +5,9 @@
 namespace ecg {
 
 // ---- He so sinh boi tools/gen_coeffs.py (scipy), fs = 500 Hz ----------------
-// iirnotch(50 Hz, Q = 20)
-static const float NOTCH_B[3] = {0.98453371f, -1.59300900f, 0.98453371f};
-static const float NOTCH_A[3] = {1.00000000f, -1.59300900f, 0.96906742f};
+// iirnotch(50 Hz, Q = 5) — du rong de chong lech tan HSI +/-2% ma giu nguyen QRS (10-30Hz)
+static const float NOTCH_B[3] = {0.94448459f, -1.52820817f, 0.94448459f};
+static const float NOTCH_A[3] = {1.00000000f, -1.52820817f, 0.88896918f};
 // butter(2, 0.67 Hz, highpass) -> 1 khau bac 2
 static const float HPF_SOS[6] = {0.99406422f, -1.98812845f, 0.99406422f, 1.00000000f, -1.98809321f, 0.98816368f};
 // butter(2, 40 Hz, lowpass) -> 1 khau bac 2
