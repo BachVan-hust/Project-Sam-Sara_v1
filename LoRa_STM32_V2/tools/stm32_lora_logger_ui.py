@@ -514,10 +514,10 @@ class LoraLoggerDesktopApp:
         self.last_grade = "CHO DU LIEU"
         self.last_pkt_info = "0 / 0 / 0"
         self.last_wave: List[float] = []
-        self.ecg_ring: deque = deque(maxlen=192)
+        self.ecg_ring: deque = deque(maxlen=128)
         self.ecg_pending: deque = deque()
         self._ecg_anim_id: Optional[str] = None
-        self._ecg_pkt_dt: float = 5.5
+        self._ecg_pkt_dt: float = 2.0
         self._ecg_last_pkt_t: float = 0.0
         self._ecg_accum: float = 0.0
         self._ecg_y_min: float = -200.0
@@ -1770,20 +1770,20 @@ class LoraLoggerDesktopApp:
         self._ecg_anim_id = None
         if not self.ecg_pending:
             return
-        # Tu dong can chinh toc do cuon theo chu ky goi thuc te (vd 5.9s -> ~16.3 diem/s, 1s -> 96 diem/s)
-        # De song luon chay lien tuc 30 FPS khong bi dung hinh giua 2 goi!
-        base_rate = 96.0 / max(0.8, self._ecg_pkt_dt)
+        # 20 FPS (50 ms) nhe CPU gap doi + toc do cuon tu nhien (nhanh hon khi goi 1s, khong bi cham 6x)
+        eff_dt = max(0.85, min(3.2, self._ecg_pkt_dt))
+        base_rate = 96.0 / eff_dt
         qlen = len(self.ecg_pending)
-        if qlen > 120:
-            rate = base_rate * 1.45
-        elif qlen > 85:
-            rate = base_rate * 1.15
-        elif qlen < 16:
-            rate = base_rate * 0.60
+        if qlen > 110:
+            rate = base_rate * 1.50
+        elif qlen > 80:
+            rate = base_rate * 1.20
+        elif qlen < 14:
+            rate = base_rate * 0.65
         else:
             rate = base_rate
 
-        self._ecg_accum += rate * 0.033
+        self._ecg_accum += rate * 0.050
         popped = int(self._ecg_accum)
         if popped > 0:
             self._ecg_accum -= popped
@@ -1809,7 +1809,7 @@ class LoraLoggerDesktopApp:
                 self._draw_main_chart()
 
         if self.ecg_pending:
-            self._ecg_anim_id = self.root.after(33, self._tick_ecg_smooth)
+            self._ecg_anim_id = self.root.after(50, self._tick_ecg_smooth)
 
     def _draw_main_chart(self) -> None:
         c = self.chart_canvas
@@ -2794,7 +2794,7 @@ class LoraLoggerDesktopApp:
             while len(self.ecg_pending) > 220:
                 self.ecg_pending.popleft()
             if not self._ecg_anim_id:
-                self._ecg_anim_id = self.root.after(33, self._tick_ecg_smooth)
+                self._ecg_anim_id = self.root.after(50, self._tick_ecg_smooth)
         rem_h_raw = d.get("rem_h")
         rem_h_eff = None
         if rem_h_raw is not None:
