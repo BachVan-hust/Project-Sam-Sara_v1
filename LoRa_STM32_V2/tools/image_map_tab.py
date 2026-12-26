@@ -682,31 +682,39 @@ class ImageMapTab(tk.Frame):
             c.create_rectangle(rx_x - 8, rx_y - 8, rx_x + 8, rx_y + 8, fill="#2563eb", outline="#ffffff", width=2, tags="ov")
             c.create_text(rx_x, rx_y - 16, text="RX (Gốc)", fill="#1d4ed8", font=(FONT_SEMI, 8), tags="ov")
 
-        # Saved pins: mac dinh hien RSSI + SNR; khi click vao diem -> hien them PDR, CRC/Lost, Margin!
+        # Danh so thu tu theo dung mien thoi gian (cu -> moi: #1 .. #N) de khop 1:1 voi bao cao Word
+        chron_pts = sorted(self.saved_points, key=lambda p: (str(p.get("saved_at", "")), str(p.get("id", ""))))
+        seq_by_id = {p["id"]: idx for idx, p in enumerate(chron_pts, 1)}
+
+        # Saved pins: vong tron danh so #1..#N theo thoi gian + nhan RSSI | SNR; click -> hien popup PDR/CRC/Margin
         self._marker_hits = []
         selected_popup: Optional[Tuple[float, float, Dict[str, Any]]] = None
-        for pt in self.saved_points:
+        for pt in chron_pts:
             px, py = self._uv_to_screen(float(pt["u"]), float(pt["v"]))
             is_sel = (pt["id"] == self.selected_point_id)
             grade = pt.get("grade", "")
-            col = "#00c087" if grade == "ON_DINH" else ("#f59e0b" if grade == "CHAP_CHON" else ("#ef4444" if grade == "MAT_SONG" else "#38bdf8"))
-            r = 8 if is_sel else 6
+            col = "#00c087" if grade == "ON_DINH" else ("#f59e0b" if grade == "CHAP_CHON" else ("#ef4444" if grade in ("MAT_SONG", "RF_OFFLINE") else "#38bdf8"))
+            r = 12 if is_sel else 10
             c.create_oval(px - r, py - r, px + r, py + r, fill=col, outline="#ffffff" if not is_sel else "#a855f7", width=2.5 if is_sel else 1.8, tags="ov")
+            seq_no = seq_by_id.get(pt["id"], 0)
+            c.create_text(px, py, text=str(seq_no), fill="#ffffff", font=(FONT_SEMI, 8 if is_sel else 7, "bold"), tags="ov")
 
             rssi_v = pt.get("rssi_avg")
             snr_v = pt.get("snr_avg")
             rssi_txt = f"{rssi_v:.0f}" if rssi_v is not None else "--"
             snr_txt = f"{snr_v:+.1f}" if snr_v is not None else "--"
             badge_txt = f"RSSI {rssi_txt} | SNR {snr_txt}"
-            nm_txt = pt.get("name", "")
-            box_w = max(130, len(badge_txt) * 6.5 + 14, len(nm_txt) * 6.5 + 14)
-            by2 = py - r - 5
-            by1 = by2 - 30
+            saved_t = str(pt.get("saved_at", ""))[-8:-3] if pt.get("saved_at") else ""
+            raw_nm = pt.get("name", "")
+            nm_txt = raw_nm if raw_nm.startswith("#") else f"#{seq_no:02d} • {saved_t}" if saved_t else f"#{seq_no:02d} {raw_nm}"
+            box_w = max(124, len(badge_txt) * 6.3 + 12, len(nm_txt) * 6.3 + 12)
+            by2 = py - r - 4
+            by1 = by2 - 28
             bx1 = max(4, min(cw - box_w - 4, px - box_w / 2))
             bx2 = bx1 + box_w
             c.create_rectangle(bx1, by1, bx2, by2, fill="#0f172a", outline="#a855f7" if is_sel else col, width=1.6, tags="ov")
-            c.create_text((bx1 + bx2) / 2, by1 + 9, text=nm_txt, fill="#f8fafc", font=(FONT_SEMI, 7), tags="ov")
-            c.create_text((bx1 + bx2) / 2, by1 + 21, text=badge_txt, fill=col, font=(FONT_MONO, 7, "bold"), tags="ov")
+            c.create_text((bx1 + bx2) / 2, by1 + 8, text=nm_txt, fill="#f8fafc", font=(FONT_SEMI, 7), tags="ov")
+            c.create_text((bx1 + bx2) / 2, by1 + 20, text=badge_txt, fill=col, font=(FONT_MONO, 7, "bold"), tags="ov")
             self._marker_hits.append((px, py, pt["id"]))
             if is_sel:
                 selected_popup = (px, py, pt)
