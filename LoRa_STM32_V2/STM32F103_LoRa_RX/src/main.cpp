@@ -54,7 +54,7 @@ struct RxRfConfig {
   uint8_t  ctrlFlags; // CFG_CTRL_* (bit7=VALID)
 };
 
-static RxRfConfig rxActiveCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1, 0};
+static RxRfConfig rxActiveCfg = {10, 125000, 6, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 3, 0};
 static RxRfConfig rxPendingCfg = rxActiveCfg;
 static bool       rxHasPendingCfg = false;
 static uint8_t    rxPendingRetries = 0;
@@ -300,8 +300,8 @@ static void applyProfile(uint8_t mode) {
     next = {12, 62500, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 8500UL, 1, 0};
     queueRxNewCfg(next, "Mode 3 ULTRA_62K:");
   } else if (mode == MODE_LONG_RANGE) {
-    next = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1, 0};
-    queueRxNewCfg(next, "Mode 1 MAX_RANGE:");
+    next = {10, 125000, 6, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 3, 0};
+    queueRxNewCfg(next, "Mode 1 HYBRID_8B:");
   } else {
     next = {10, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4000UL, 2, 0};
     queueRxNewCfg(next, "Mode 2 MAX_ECG:");

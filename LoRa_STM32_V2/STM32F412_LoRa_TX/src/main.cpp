@@ -267,10 +267,12 @@ struct TxRfConfig {
   uint8_t  pktType; // 1 = 32B Vitals, 2 = 220B ECG
 };
 
-static TxRfConfig activeCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, 1};
+static TxRfConfig activeCfg = {10, 125000, 6, 17, 180, LORA_PREAMBLE_LEN, 4500UL, 1800, 10500UL, 3};
 static TxRfConfig pendingCfg = activeCfg;
 static bool       hasPendingCfg = false;
 static uint8_t    pendingRetries = 0;
+static uint8_t    m1EventWaveBurst = 0;
+static bool       m1WasAbnormal    = false;
 static char       cmdBuf[64];
 static uint8_t    cmdLen = 0;
 
@@ -659,9 +661,9 @@ static void applyProfile(uint8_t mode) {
     if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 3 ULTRA_62K:"); }
     else queueNewConfig(next, "Mode 3 ULTRA_62K");
   } else if (mode == MODE_LONG_RANGE) {
-    next = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, 1};
-    if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 1 MAX_RANGE:"); }
-    else queueNewConfig(next, "Mode 1 MAX_RANGE");
+    next = {10, 125000, 6, 17, 180, LORA_PREAMBLE_LEN, 4500UL, 1800, 10500UL, 3};
+    if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 1 HYBRID_8B:"); }
+    else queueNewConfig(next, "Mode 1 HYBRID_8B");
   } else {
     next = {10, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4000UL, 1150, 9000UL, 2};
     if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 2 MAX_ECG:"); }
@@ -764,20 +766,40 @@ static void sendPacket() {
     return;
   }
 
-  if (activeCfg.pktType == 3) {
+  // Hybrid Event-Driven M1:
+  //   - Binh thuong o M1 (8B Status / 32B Vitals): gui 8B sieu gon (ToA ngan, chong nhieu tot, tiet kiem pin)
+  //   - Khi phat hien bat thuong (NO_PULSE hoac HR < 50 / HR > 120 bpm hoac ECG Alert):
+  //     tu dong chen 2 goi 220B ECG (neu SF <= 10, an toan IWDG) hoac 2 goi 32B Vitals (neu SF11/12) de RX xac minh!
+  uint8_t sendPktType = activeCfg.pktType;
+  if (activeCfg.pktType == 3 || activeCfg.pktType == 1) {
+    bool ecgAbnormal = ecgAlertNow || (curStatus == STATUS_NO_PULSE) ||
+                       (!realLeadOff && realHrX10 > 0 && (realHrX10 < 500 || realHrX10 > 1200));
+    if (ecgAbnormal && !m1WasAbnormal) {
+      m1EventWaveBurst = 2;
+      Serial.println("# [F412 V2] M1 HYBRID EVENT: Phat hien bat thuong ECG -> chen 2 goi xac minh!");
+    }
+    m1WasAbnormal = ecgAbnormal;
+    if (m1EventWaveBurst > 0) {
+      m1EventWaveBurst--;
+      sendPktType = (activeCfg.sf <= 10) ? 2 : 1; // SF<=10: gui song 220B; SF11/12: gui 32B Vitals an toan IWDG!
+    }
+  }
+
+  if (sendPktType == 3) {
     // Duty-Cycle AD8232: bat nhanh truoc khi phat goi 8B -> tat ngay sau khi do (< 1 uA)
     bool prevEcgOn = ecgPowerOn;
     if (!prevEcgOn) {
       setEcgSensorPower(true);
       delay(30); // On dinh ngan cam bien AD8232
     }
-    // Tuy chon doc chan LO-/LO+ that (bat bang phim 'l' khi da gan dien cuc AD8232)
+    // Cap nhat LEAD_OFF ma KHONG ghi de mat STATUS_NO_PULSE tu ecg_dsp!
     if (autoLeadOff) {
       bool loOff = (digitalRead(PIN_ECG_LO_M) == HIGH) || (digitalRead(PIN_ECG_LO_P) == HIGH);
-      curStatus = loOff ? STATUS_LEAD_OFF : STATUS_ALIVE;
+      if (loOff) curStatus = STATUS_LEAD_OFF;
+      else if (curStatus == STATUS_LEAD_OFF) curStatus = STATUS_ALIVE;
     }
     sampleVbatMvIfConnected();
-    // Goi sieu gon 8 B (ALIVE / LEAD_OFF / NO_PULSE + bat_pct + CRC16) -> giam 50% ToA o SF12!
+    // Goi sieu gon 8 B (ALIVE / LEAD_OFF / NO_PULSE + bat_pct + CRC16) -> giam 50-85% ToA!
     Stm32StatusPkt sp = {};
     sp.magic   = LORA_STATUS_MAGIC;
     sp.seq     = (uint16_t)(seq++ & 0xFFFF);
@@ -796,10 +818,10 @@ static void sendPacket() {
     toa = millis() - t0;
     const char* sName = (sp.status == STATUS_ALIVE) ? "ALIVE" : (sp.status == STATUS_LEAD_OFF ? "LEAD_OFF" : "NO_PULSE");
     Serial.print("# [F412 TX] seq="); Serial.print(sp.seq);
-    Serial.print(" | STS 8B="); Serial.print(sName);
+    Serial.print(" | M1 STS 8B="); Serial.print(sName);
     Serial.print(" | Bat="); Serial.print(sp.bat_pct);
     Serial.print("% | ToA="); Serial.print(toa); Serial.println(" ms");
-  } else if (activeCfg.pktType == 1) {
+  } else if (sendPktType == 1) {
     Stm32LongRangePkt pkt = {};
     uint8_t ecgCase = realLeadOff ? 3 : (realHrX10 > 1000 ? 1 : (realHrX10 > 0 && realHrX10 < 550 ? 2 : 0));
     pkt.hdr.magic        = LORA_STM32_MAGIC;

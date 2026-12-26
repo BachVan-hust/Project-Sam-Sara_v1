@@ -81,36 +81,36 @@ THRESHOLDS: Dict[int, Dict[str, Any]] = {
 SNR_LIMITS: Dict[int, float] = {7: -7.5, 8: -10.0, 9: -12.5, 10: -15.0, 11: -17.5, 12: -20.0}
 
 PRESET_RF: Dict[int, Dict[str, Any]] = {
-    1: {"sf": 12, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 4500, "pkt": 1},
+    1: {"sf": 10, "bw": 125000, "cr": 6, "pwr": 17, "ocp": 180, "pre": 12, "per": 4500, "pkt": 3},
     2: {"sf": 10, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 4000, "pkt": 2},
     3: {"sf": 12, "bw": 62500,  "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 8500, "pkt": 1},
 }
 
 # Ma tran rang buoc: M1/M2/M3 chi hoat dong TOI DA trong vung cho phep cua tung Mode pin!
-# Khop 100% voi ham resolveMissionForBattery() tren STM32F412 TX
+# M1 mac dinh Hybrid 8B Status (ALIVE/LEAD_OFF/NO_PULSE + tu chen 2 goi song 220B khi bat thuong!)
 BATTERY_MATRIX: Dict[str, Dict[int, Dict[str, Any]]] = {
     "Khong gioi han (Raw)": {
-        1: {"sf": 12, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 4500,  "pkt": 1},
+        1: {"sf": 10, "bw": 125000, "cr": 6, "pwr": 17, "ocp": 180, "pre": 12, "per": 4500,  "pkt": 3},
         2: {"sf": 10, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 4000,  "pkt": 2},
         3: {"sf": 12, "bw": 62500,  "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 8500,  "pkt": 1},
     },
     "NORMAL (>30%)": {
-        1: {"sf": 11, "bw": 125000, "cr": 7, "pwr": 17, "ocp": 180, "pre": 12, "per": 8000,  "pkt": 1},
+        1: {"sf": 10, "bw": 125000, "cr": 6, "pwr": 14, "ocp": 140, "pre": 10, "per": 6000,  "pkt": 3},
         2: {"sf": 9,  "bw": 125000, "cr": 6, "pwr": 17, "ocp": 180, "pre": 10, "per": 6000,  "pkt": 2},
         3: {"sf": 12, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 10000, "pkt": 1},
     },
     "ALERT (ECG / SOS)": {
-        1: {"sf": 12, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 4500,  "pkt": 1},
+        1: {"sf": 10, "bw": 125000, "cr": 7, "pwr": 20, "ocp": 240, "pre": 12, "per": 4500,  "pkt": 3},
         2: {"sf": 10, "bw": 125000, "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 4000,  "pkt": 2},
         3: {"sf": 12, "bw": 62500,  "cr": 8, "pwr": 20, "ocp": 240, "pre": 12, "per": 8500,  "pkt": 1},
     },
     "POWER_SAVE (15-30%)": {
-        1: {"sf": 10, "bw": 125000, "cr": 6, "pwr": 14, "ocp": 140, "pre": 10, "per": 18000, "pkt": 1},
+        1: {"sf": 10, "bw": 125000, "cr": 6, "pwr": 14, "ocp": 140, "pre": 10, "per": 18000, "pkt": 3},
         2: {"sf": 8,  "bw": 250000, "cr": 5, "pwr": 14, "ocp": 140, "pre": 8,  "per": 18000, "pkt": 2},
         3: {"sf": 11, "bw": 125000, "cr": 7, "pwr": 17, "ocp": 180, "pre": 12, "per": 24000, "pkt": 1},
     },
     "CRITICAL (<15%)": {
-        1: {"sf": 10, "bw": 125000, "cr": 5, "pwr": 10, "ocp": 100, "pre": 10, "per": 25000, "pkt": 1},
+        1: {"sf": 10, "bw": 125000, "cr": 5, "pwr": 10, "ocp": 100, "pre": 10, "per": 25000, "pkt": 3},
         2: {"sf": 8,  "bw": 250000, "cr": 5, "pwr": 10, "ocp": 100, "pre": 8,  "per": 25000, "pkt": 2},
         3: {"sf": 12, "bw": 125000, "cr": 6, "pwr": 14, "ocp": 140, "pre": 12, "per": 30000, "pkt": 1},
     },
@@ -2178,7 +2178,7 @@ class LoraLoggerDesktopApp:
         self.rf_pre_var.set(str(pr["pre"]))
         self.tx_pwr_var.set(str(pr["pwr"]))
         self.tx_ocp_var.set(str(pr["ocp"]))
-        self.tx_pkt_var.set("220B ECG" if pr["pkt"] == 2 else "32B Vitals")
+        self.tx_pkt_var.set("220B ECG" if pr["pkt"] == 2 else ("8B Status" if pr["pkt"] == 3 else "32B Vitals"))
         self.tx_per_var.set(str(pr["per"]))
         self.rx_to_var.set(str(pr["per"] * 2 + 1500))
         self._update_rf_preview(commit=send_serial)
