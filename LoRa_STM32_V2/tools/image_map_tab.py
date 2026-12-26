@@ -505,6 +505,16 @@ class ImageMapTab(tk.Frame):
             zb.configure(bg=T["panel2"], fg=T["fg"])
         self.zoom_lbl.configure(bg=T["panel2"], fg=T["fg"])
         self.right.configure(bg=T["panel"], highlightbackground=T["border"])
+        is_dark = T.get("bg", "").lower().startswith("#0") or T.get("bg", "").lower().startswith("#1")
+        if hasattr(self, "pts_tree"):
+            if is_dark:
+                self.pts_tree.tag_configure("grade_ok",   background="#064e3b", foreground="#a7f3d0")
+                self.pts_tree.tag_configure("grade_warn", background="#451a03", foreground="#fde68a")
+                self.pts_tree.tag_configure("grade_off",  background="#450a0a", foreground="#fecaca")
+            else:
+                self.pts_tree.tag_configure("grade_ok",   background="#dcfce7", foreground="#166534")
+                self.pts_tree.tag_configure("grade_warn", background="#fef3c7", foreground="#92400e")
+                self.pts_tree.tag_configure("grade_off",  background="#fee2e2", foreground="#991b1b")
 
         for sec in (self.sec_loc, self.sec_time, self.sec_list):
             sec.configure(bg=T["panel2"], highlightbackground=T["border"])
@@ -880,11 +890,17 @@ class ImageMapTab(tk.Frame):
         try:
             for item in self.pts_tree.get_children():
                 self.pts_tree.delete(item)
-            for pt in self.saved_points:
+            chron_pts = sorted(self.saved_points, key=lambda p: (str(p.get("saved_at", "")), str(p.get("id", ""))))
+            for idx, pt in enumerate(chron_pts, 1):
                 rssi_s = f"{pt['rssi_avg']:.0f}" if pt.get("rssi_avg") is not None else "--"
                 pdr_s = f"{pt['pdr_avg']:.0f}" if pt.get("pdr_avg") is not None else "--"
                 win_s = f"{pt.get('t_start', '')[:5]}-{pt.get('t_end', '')[:5]}"
-                self.pts_tree.insert("", "end", iid=pt["id"], values=(pt["name"], win_s, rssi_s, pdr_s, pt.get("pkt_count", 0)))
+                g = pt.get("grade", "")
+                tag = "grade_ok" if g == "ON_DINH" else ("grade_warn" if g == "CHAP_CHON" else ("grade_off" if g in ("RF_OFFLINE", "MAT_SONG") else ""))
+                nm = pt.get("name", "")
+                if not nm.startswith("#"):
+                    nm = f"#{idx:02d} • {nm}"
+                self.pts_tree.insert("", "end", iid=pt["id"], values=(nm, win_s, rssi_s, pdr_s, pt.get("pkt_count", 0)), tags=(tag,) if tag else ())
         finally:
             self._suppress_tree_select = False
 
