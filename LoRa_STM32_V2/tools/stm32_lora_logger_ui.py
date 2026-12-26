@@ -2723,6 +2723,33 @@ class LoraLoggerDesktopApp:
             self.foot_lbl.configure(text=f"OTA SYNC OK: TX & RX da chuyen sang {desc}")
             self._append_log("INFO", f"[{ts}] ✓ XAC NHAN: TX da chuyen thanh cong sang {desc}")
             self._update_hist_ota("✓ TX XAC NHAN", "ota_ok", ota)
+        elif st == "TX_AUTO":
+            # TX tu doi thong so qua Adaptive ADR / Auto Pin -> dong bo ngay len Frontend, nhap nhay xanh & ghi Lich su!
+            old_cfg = self._parse_rf_split()
+            bw_lbl = {62500: "62.5 kHz", 125000: "125 kHz", 250000: "250 kHz", 500000: "500 kHz"}.get(bw_hz, "125 kHz")
+            pkt_lbl = "220B ECG" if pkt == 2 else ("8B Status" if pkt == 3 else "32B Vitals")
+            per_ms = int(ota.get("per", old_cfg["tx_per"]))
+            self.rf_sf_var.set(str(sf))
+            self.rf_bw_var.set(bw_lbl)
+            self.rf_cr_var.set(f"4/{cr}")
+            self.tx_pwr_var.set(str(pwr))
+            if ota.get("pre") is not None:
+                self.rf_pre_var.set(str(ota.get("pre")))
+            self.tx_per_var.set(str(per_ms))
+            self.rx_to_var.set(str(per_ms * 2 + 1500))
+            self.tx_pkt_var.set(pkt_lbl)
+            new_cfg = self._parse_rf_split()
+            changed_keys = [k for k in ("sf", "bw", "cr", "pre", "tx_pwr", "pkt", "tx_per") if old_cfg.get(k) != new_cfg.get(k)]
+            self._update_rf_preview(commit=True)
+            lbl_map = {"sf": "SF", "bw": "BW", "cr": "CR", "pre": "Pre", "tx_pwr": "Pwr", "pkt": "Goi", "tx_per": "Per"}
+            chg_txt = ",".join(lbl_map[k] for k in changed_keys) if changed_keys else "ADR"
+            self._record_cfg_history(f"AUTO ADR [{chg_txt}]", new_cfg)
+            self._update_hist_ota("✓ TX TU CHUYEN", "ota_ok", ota)
+            if changed_keys:
+                self._flash_changed_fields(changed_keys)
+            self.ota_status_lbl.configure(text=f"⚡ [{ts}] TX TU CHUYEN (ADR): {desc}", fg=self.T["info"])
+            self.foot_lbl.configure(text=f"AUTO ADR: TX & RX da tu chuyen sang {desc}")
+            self._append_log("INFO", f"[{ts}] ⚡ AUTO ADR: TX tu dong doi sang {desc} (thay doi: {chg_txt})")
         elif st == "FAIL":
             self.ota_status_lbl.configure(text=f"✗ [{ts}] OTA THAT BAI — giu mode cu ({desc})", fg=self.T["down"])
             self.foot_lbl.configure(text=f"OTA FAIL: TX khong tra loi CKA1 sau 3 lan thu, giu nguyen {desc}")

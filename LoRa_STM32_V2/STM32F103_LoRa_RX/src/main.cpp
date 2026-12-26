@@ -469,6 +469,7 @@ static void handlePacket(int pktSize) {
       applyCustomRf(newCfg.sf, newCfg.bwHz, newCfg.crDenom, newCfg.txPowerDbm,
                     newCfg.ocpMa, newCfg.preambleLen, newCfg.periodMs, newCfg.pktType,
                     "OTA CAP NHAT TU TX:");
+      emitRxOtaJson("TX_AUTO", rxActiveCfg);
       lastRxOkMs = millis();
       return;
     }

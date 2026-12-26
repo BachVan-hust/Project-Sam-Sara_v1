@@ -939,7 +939,8 @@ static void sendPacket() {
   if (adrEnabled && loraReady && !hasPendingCfg) {
     AdaptiveState nextAdr = adrEngine.state;
     AdrProfile ap = {};
-    if (adrEngine.decide((uint8_t)curBatMode, ecgAlertNow, nextAdr, ap)) {
+    bool emergencyAlert = ecgAlertNow || (curStatus == STATUS_NO_PULSE);
+    if (adrEngine.decide((uint8_t)curBatMode, emergencyAlert, nextAdr, ap)) {
       TxRfConfig nextCfg = {
         ap.sf, ap.bwHz, ap.crDenom, ap.txPowerDbm, ap.ocpMa, ap.preambleLen,
         ap.periodMs, calcSafeAckWaitMs(ap.sf, ap.bwHz, ap.crDenom, ap.preambleLen),
