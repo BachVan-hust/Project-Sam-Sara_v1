@@ -277,10 +277,11 @@ static void buildCfgPkt(const TxRfConfig& c, Stm32CfgPkt& p) {
   p.pkt_type     = c.pktType;
   p.bw_khz_x10   = (uint16_t)(c.bwHz / 100UL);
   p.period_ms    = (uint16_t)c.periodMs;
+  p.ctrl_flags   = 0;
   p.crc16        = stm32Crc16((const uint8_t*)&p, sizeof(p) - 2);
 }
 
-static bool parseCfgPkt(const uint8_t* buf, uint8_t len, TxRfConfig& out, uint16_t& outCrc) {
+static bool parseCfgPkt(const uint8_t* buf, uint8_t len, TxRfConfig& out, uint16_t& outCrc, uint8_t& outCtrlFlags) {
   if (len != sizeof(Stm32CfgPkt)) return false;
   Stm32CfgPkt p;
   memcpy(&p, buf, sizeof(p));
@@ -288,6 +289,7 @@ static bool parseCfgPkt(const uint8_t* buf, uint8_t len, TxRfConfig& out, uint16
   uint16_t calc = stm32Crc16((const uint8_t*)&p, sizeof(p) - 2);
   if (calc != p.crc16) return false;
   outCrc = p.crc16;
+  outCtrlFlags     = p.ctrl_flags;
   out.sf           = (p.sf < 7) ? 7 : (p.sf > 12 ? 12 : p.sf);
   out.crDenom      = (p.cr_denom < 5) ? 5 : (p.cr_denom > 8 ? 8 : p.cr_denom);
   out.txPowerDbm   = (int8_t)((p.tx_power_dbm < 2) ? 2 : (p.tx_power_dbm > 20 ? 20 : p.tx_power_dbm));
@@ -797,7 +799,7 @@ static void sendPacket() {
     pkt.hdr.version      = LORA_STM32_VERSION;
     pkt.hdr.mode         = curMode;
     pkt.hdr.node_id      = LORA_NODE_ID;
-    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (realLeadOff ? 0x00 : 0x01));
+    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (((uint8_t)adrEngine.state & 0x07U) << 1) | (realLeadOff ? 0x00 : 0x01));
     pkt.hdr.seq          = seq++;
     pkt.hdr.tx_uptime_ms = t0;
     pkt.hr_bpm_x10       = realHrX10;
@@ -829,7 +831,7 @@ static void sendPacket() {
     pkt.hdr.version      = LORA_STM32_VERSION;
     pkt.hdr.mode         = MODE_FAST_TEST;
     pkt.hdr.node_id      = LORA_NODE_ID;
-    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (realLeadOff ? 0x00 : 0x01));
+    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (((uint8_t)adrEngine.state & 0x07U) << 1) | (realLeadOff ? 0x00 : 0x01));
     pkt.hdr.seq          = seq++;
     pkt.hdr.tx_uptime_ms = t0;
     pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;
@@ -877,7 +879,8 @@ static void sendPacket() {
     } else if (ackLen == sizeof(Stm32CfgPkt)) {
       TxRfConfig rxNewCfg;
       uint16_t cfgCrc = 0;
-      if (parseCfgPkt(ackBuf, ackLen, rxNewCfg, cfgCrc)) {
+      uint8_t rxCtrlFlags = 0;
+      if (parseCfgPkt(ackBuf, ackLen, rxNewCfg, cfgCrc, rxCtrlFlags)) {
         rxNewCfg.ackWaitMs = calcSafeAckWaitMs(rxNewCfg.sf, rxNewCfg.bwHz, rxNewCfg.crDenom, rxNewCfg.preambleLen);
         Stm32CfgAckPkt cack;
         cack.magic     = LORA_CFG_ACK_MAGIC;
@@ -887,6 +890,20 @@ static void sendPacket() {
         IWatchdog.reload();
         lora.sendPacket((const uint8_t*)&cack, sizeof(cack), 5000, serviceStatusLed);
         IWatchdog.reload();
+        if (rxCtrlFlags & CFG_CTRL_VALID) {
+          bool newAdr = (rxCtrlFlags & CFG_CTRL_ADR) != 0;
+          if (newAdr && !adrEnabled) adrEngine.reset();
+          adrEnabled     = newAdr;
+          autoBatMgr     = (rxCtrlFlags & CFG_CTRL_AUTO_BAT) != 0;
+          ecgAlertNow    = (rxCtrlFlags & CFG_CTRL_ALERT) != 0;
+          stopModeManual = (rxCtrlFlags & CFG_CTRL_STOP) != 0;
+          autoLeadOff    = (rxCtrlFlags & CFG_CTRL_AUTO_LO) != 0;
+          Serial.print("# [F412 V2] OTA CTRL: ADR="); Serial.print(adrEnabled ? 1 : 0);
+          Serial.print(" AUTO_PIN="); Serial.print(autoBatMgr ? 1 : 0);
+          Serial.print(" ALERT="); Serial.print(ecgAlertNow ? 1 : 0);
+          Serial.print(" STOP="); Serial.print(stopModeManual ? 1 : 0);
+          Serial.print(" LO="); Serial.println(autoLeadOff ? 1 : 0);
+        }
         activeCfg = rxNewCfg;
         curMode = (activeCfg.pktType == 2) ? MODE_FAST_TEST : MODE_LONG_RANGE;
         hasPendingCfg = false;

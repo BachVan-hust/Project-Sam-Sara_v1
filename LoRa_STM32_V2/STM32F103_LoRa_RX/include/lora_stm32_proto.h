@@ -89,6 +89,13 @@ struct Stm32AckPkt {
   uint32_t seq;
 };
 
+#define CFG_CTRL_ADR      0x01U  // bit0: Auto ADR Engine (S0..S4)
+#define CFG_CTRL_AUTO_BAT 0x02U  // bit1: Auto Battery Manager
+#define CFG_CTRL_ALERT    0x04U  // bit2: ECG Alert flag
+#define CFG_CTRL_STOP     0x08U  // bit3: STOP Mode (RTC LSI)
+#define CFG_CTRL_AUTO_LO  0x10U  // bit4: Auto Lead-Off (PC0/PC14)
+#define CFG_CTRL_VALID    0x80U  // bit7: 1 = ap dung ctrl_flags nay tren TX
+
 struct Stm32CfgPkt {
   uint32_t magic;        // LORA_CFG_MAGIC
   uint8_t  sf;           // 7..12
@@ -99,6 +106,7 @@ struct Stm32CfgPkt {
   uint8_t  pkt_type;     // 1 = 32B Vitals, 2 = 220B ECG, 3 = 8B Status
   uint16_t bw_khz_x10;   // 625 (62.5k), 1250 (125k), 2500 (250k), 5000 (500k)
   uint16_t period_ms;    // 400..30000
+  uint8_t  ctrl_flags;   // CFG_CTRL_* (bit7=VALID, bits0..4=ADR/AutoBat/Alert/STOP/LO)
   uint16_t crc16;
 };
 
@@ -114,7 +122,7 @@ static_assert(sizeof(Stm32LongRangePkt) == 32, "Stm32LongRangePkt phai la 32 B")
 static_assert(sizeof(Stm32FastTestPkt)  == 220, "Stm32FastTestPkt phai la 220 B");
 static_assert(sizeof(Stm32StatusPkt)    == 8,  "Stm32StatusPkt phai la 8 B");
 static_assert(sizeof(Stm32AckPkt)       == 8,  "Stm32AckPkt phai la 8 B");
-static_assert(sizeof(Stm32CfgPkt)       == 16, "Stm32CfgPkt phai la 16 B");
+static_assert(sizeof(Stm32CfgPkt)       == 17, "Stm32CfgPkt phai la 17 B");
 static_assert(sizeof(Stm32CfgAckPkt)    == 8,  "Stm32CfgAckPkt phai la 8 B");
 
 static inline uint16_t stm32Crc16(const uint8_t* d, size_t n) {

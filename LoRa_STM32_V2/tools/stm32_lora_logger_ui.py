@@ -603,6 +603,10 @@ class LoraLoggerDesktopApp:
         self.tx_auto_bat_on = False
         self.tx_ecg_alert_on = False
         self.tx_adr_on = False
+        self._adr_ewma_rssi: Optional[float] = None
+        self._adr_ewma_snr: Optional[float] = None
+        self._adr_win: deque = deque(maxlen=10)
+        self._adr_last_lost_total: int = 0
         self.tx_stop_on = False
         self.tx_auto_lo_on = False
         self.adr_state_str = "S2_ADAPTIVE"
@@ -2292,14 +2296,35 @@ class LoraLoggerDesktopApp:
         for pb in self._preset_btns.values():
             pb.configure(state=w_state)
 
+    def _build_tx_ctrl_flags(self) -> int:
+        flags = 0
+        if self.tx_adr_on:
+            flags |= 0x01  # CFG_CTRL_ADR
+        if self.tx_auto_bat_on:
+            flags |= 0x02  # CFG_CTRL_AUTO_BAT
+        if self.tx_ecg_alert_on:
+            flags |= 0x04  # CFG_CTRL_ALERT
+        if self.tx_stop_on:
+            flags |= 0x08  # CFG_CTRL_STOP
+        if self.tx_auto_lo_on:
+            flags |= 0x10  # CFG_CTRL_AUTO_LO
+        return flags
+
+    def _send_tx_ctrl_ota(self, single_char: str) -> None:
+        # Neu co COM phu noi thang TX -> gui phim don truc tiep; nguoc lai gui OTA CTRL:<flags> qua RX!
+        if self._send_to_second_port(single_char):
+            return
+        flags = self._build_tx_ctrl_flags()
+        self._send_cmd(f"\nCTRL:{flags}\n")
+
     def _toggle_tx_auto_bat(self) -> None:
         self.tx_auto_bat_on = not self.tx_auto_bat_on
         self._update_rf_preview(commit=True)
         self._refresh_tx_flag_buttons()
         cfg = self._parse_rf_split()
         self._record_cfg_history(f"AUTO PIN {'ON' if self.tx_auto_bat_on else 'OFF'} [{cfg['tx_bat_mah']}mAh]", cfg)
-        self._send_to_tx_preferred("a")
-        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Auto Battery Manager: {'ON' if self.tx_auto_bat_on else 'OFF'} (Pin TX {cfg['tx_bat_mah']} mAh)")
+        self._send_tx_ctrl_ota("a")
+        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Auto Battery Manager: {'ON' if self.tx_auto_bat_on else 'OFF'} (OTA CTRL -> TX)")
 
     def _toggle_tx_ecg_alert(self) -> None:
         self.tx_ecg_alert_on = not self.tx_ecg_alert_on
@@ -2307,8 +2332,8 @@ class LoraLoggerDesktopApp:
         self._refresh_tx_flag_buttons()
         cfg = self._parse_rf_split()
         self._record_cfg_history(f"ALERT {'ON' if self.tx_ecg_alert_on else 'OFF'} [{cfg['tx_bat_mah']}mAh]", cfg)
-        self._send_to_tx_preferred("e")
-        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] ECG Alert: {'ON' if self.tx_ecg_alert_on else 'OFF'} (gui lenh 'e' sang TX)")
+        self._send_tx_ctrl_ota("e")
+        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] ECG Alert: {'ON' if self.tx_ecg_alert_on else 'OFF'} (OTA CTRL -> TX)")
 
     def _toggle_tx_adr(self) -> None:
         self.tx_adr_on = not self.tx_adr_on
@@ -2318,24 +2343,24 @@ class LoraLoggerDesktopApp:
         self._refresh_tx_flag_buttons()
         cfg = self._parse_rf_split()
         self._record_cfg_history(f"ADR {'ON' if self.tx_adr_on else 'OFF'} [{cfg['tx_bat_mah']}mAh]", cfg)
-        self._send_to_tx_preferred("d")
-        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Adaptive ADR Engine (S0..S4): {'ON' if self.tx_adr_on else 'OFF'} (Pin TX {cfg['tx_bat_mah']} mAh)")
+        self._send_tx_ctrl_ota("d")
+        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Adaptive ADR Engine (S0..S4): {'ON' if self.tx_adr_on else 'OFF'} (OTA CTRL -> TX)")
 
     def _toggle_tx_stop(self) -> None:
         self.tx_stop_on = not self.tx_stop_on
         self._refresh_tx_flag_buttons()
         cfg = self._parse_rf_split()
         self._record_cfg_history(f"STOP {'ON' if self.tx_stop_on else 'OFF'}", cfg)
-        self._send_to_tx_preferred("p")
-        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] STOP Mode (RTC LSI): {'ON' if self.tx_stop_on else 'OFF'} (gui lenh 'p' sang TX)")
+        self._send_tx_ctrl_ota("p")
+        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] STOP Mode (RTC LSI): {'ON' if self.tx_stop_on else 'OFF'} (OTA CTRL -> TX)")
 
     def _toggle_tx_auto_lo(self) -> None:
         self.tx_auto_lo_on = not self.tx_auto_lo_on
         self._refresh_tx_flag_buttons()
         cfg = self._parse_rf_split()
         self._record_cfg_history(f"LO± {'ON' if self.tx_auto_lo_on else 'OFF'}", cfg)
-        self._send_to_tx_preferred("l")
-        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Auto Lead-Off (PC0/PC1): {'ON' if self.tx_auto_lo_on else 'OFF'} (gui lenh 'l' sang TX)")
+        self._send_tx_ctrl_ota("l")
+        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Auto Lead-Off (PC0/PC14): {'ON' if self.tx_auto_lo_on else 'OFF'} (OTA CTRL -> TX)")
 
     def _auto_set_period(self) -> None:
         if self.tx_auto_bat_on:
@@ -2818,6 +2843,50 @@ class LoraLoggerDesktopApp:
 
         if self.rec_active:
             self._write_rec_row("PKT", d)
+
+        # Cap nhat live the ADAPTIVE EMBEDDED SYSTEM (ADR) ngay ca khi chi cam 1 cap USB o RX!
+        if not is_no_lora:
+            r_now = float(d.get("rssi", 0.0))
+            s_now = float(d.get("snr", 0.0))
+            if self._adr_ewma_rssi is None:
+                self._adr_ewma_rssi = r_now
+                self._adr_ewma_snr = s_now
+            else:
+                self._adr_ewma_rssi = 0.75 * self._adr_ewma_rssi + 0.25 * r_now
+                self._adr_ewma_snr = 0.75 * self._adr_ewma_snr + 0.25 * s_now
+            lost_tot = int(d.get("lost", 0) or 0)
+            if lost_tot > self._adr_last_lost_total:
+                for _ in range(min(5, lost_tot - self._adr_last_lost_total)):
+                    self._adr_win.append(0)
+            self._adr_last_lost_total = lost_tot
+            self._adr_win.append(1 if d.get("ok", False) else 0)
+            pdr10 = (100.0 * sum(self._adr_win) / len(self._adr_win)) if self._adr_win else 0.0
+            dt_s = max(0.4, min(30.0, float(d.get("delta_ms", 0) or 0) / 1000.0))
+            i_cur = float(i_ma) if i_ma is not None else float(self.last_rf_metrics.get("i_tot_ma", 0.0) or 0.0)
+            e_ok = i_cur * dt_s
+            self.adr_metrics_str = f"EWMA: {self._adr_ewma_rssi:.1f} dBm / {self._adr_ewma_snr:+.1f} dB  •  PDR10: {pdr10:.0f}%  •  E_ok: {e_ok:.1f} mAs/pkt"
+            adr_st_raw = d.get("adr_st")
+            if adr_st_raw is not None:
+                st_names = ("S0_ULTRA_LOW", "S1_NORMAL", "S2_ADAPTIVE", "S3_ROBUST", "S4_RECOVERY")
+                idx_st = int(adr_st_raw)
+                if 0 <= idx_st < len(st_names):
+                    new_st = st_names[idx_st]
+                    if new_st != self._last_adr_hist_state:
+                        prev_st = self._last_adr_hist_state or "INIT"
+                        self._last_adr_hist_state = new_st
+                        cfg_adr = self._parse_rf_split()
+                        self.adr_last_trans = f"Chuyen gan nhat: {prev_st} -> {new_st}  ({ts})"
+                        if hasattr(self, "adr_tree"):
+                            self.adr_tree.insert("", 0, values=(
+                                ts, prev_st, new_st,
+                                f"EWMA {self._adr_ewma_rssi:.1f}dBm/{self._adr_ewma_snr:+.1f}dB • PDR10 {pdr10:.0f}% • E_ok {e_ok:.1f}mAs",
+                                f"{cfg_adr['tx_bat_mah']} mAh",
+                            ))
+                            kids_a = self.adr_tree.get_children()
+                            if len(kids_a) > 150:
+                                self.adr_tree.delete(kids_a[-1])
+                    self.adr_state_str = new_st
+            self._refresh_tx_flag_buttons()
 
         self._refresh_watchlist()
         if self.active_metric == "ecg_wave" and self.chart_canvas.find_withtag("ecg_line"):

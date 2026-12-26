@@ -50,10 +50,11 @@ struct RxRfConfig {
   uint8_t  ocpMa;
   uint16_t preambleLen;
   uint32_t periodMs;
-  uint8_t  pktType; // 1 = 32B Vitals, 2 = 220B ECG
+  uint8_t  pktType;   // 1 = 32B Vitals, 2 = 220B ECG, 3 = 8B Status
+  uint8_t  ctrlFlags; // CFG_CTRL_* (bit7=VALID)
 };
 
-static RxRfConfig rxActiveCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1};
+static RxRfConfig rxActiveCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1, 0};
 static RxRfConfig rxPendingCfg = rxActiveCfg;
 static bool       rxHasPendingCfg = false;
 static uint8_t    rxPendingRetries = 0;
@@ -69,6 +70,7 @@ static void buildRxCfgPkt(const RxRfConfig& c, Stm32CfgPkt& p) {
   p.pkt_type     = c.pktType;
   p.bw_khz_x10   = (uint16_t)(c.bwHz / 100UL);
   p.period_ms    = (uint16_t)c.periodMs;
+  p.ctrl_flags   = c.ctrlFlags;
   p.crc16        = stm32Crc16((const uint8_t*)&p, sizeof(p) - 2);
 }
 
@@ -295,21 +297,29 @@ static void queueRxNewCfg(const RxRfConfig& next, const char* label) {
 static void applyProfile(uint8_t mode) {
   RxRfConfig next;
   if (mode == MODE_ULTRA_RANGE) {
-    next = {12, 62500, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 8500UL, 1};
+    next = {12, 62500, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 8500UL, 1, 0};
     queueRxNewCfg(next, "Mode 3 ULTRA_62K:");
   } else if (mode == MODE_LONG_RANGE) {
-    next = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1};
+    next = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1, 0};
     queueRxNewCfg(next, "Mode 1 MAX_RANGE:");
   } else {
-    next = {10, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4000UL, 2};
+    next = {10, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4000UL, 2, 0};
     queueRxNewCfg(next, "Mode 2 MAX_ECG:");
   }
 }
 
 static void handleCustomCfgLine(const char* line) {
-  int sf = 12, cr = 8, pwr = 20, ocp = 240, pre = 12, pkt = 1;
+  int ctrlVal = 0;
+  if (sscanf(line, "CTRL:%d", &ctrlVal) == 1) {
+    RxRfConfig next = rxActiveCfg;
+    next.ctrlFlags = (uint8_t)((ctrlVal & 0x7F) | CFG_CTRL_VALID);
+    queueRxNewCfg(next, "OTA CTRL FLAGS:");
+    return;
+  }
+  int sf = 12, cr = 8, pwr = 20, ocp = 240, pre = 12, pkt = 1, cflags = 0;
   long bw = 125000, per = 4500;
-  if (sscanf(line, "CFG:%d,%ld,%d,%d,%d,%d,%ld,%d", &sf, &bw, &cr, &pwr, &ocp, &pre, &per, &pkt) == 8) {
+  int nParsed = sscanf(line, "CFG:%d,%ld,%d,%d,%d,%d,%ld,%d,%d", &sf, &bw, &cr, &pwr, &ocp, &pre, &per, &pkt, &cflags);
+  if (nParsed >= 8) {
     if (sf < 7) sf = 7;
     if (sf > 12) sf = 12;
     if (bw <= 62500) bw = 62500;
@@ -327,9 +337,10 @@ static void handleCustomCfgLine(const char* line) {
     if (per < 400) per = 400;
     if (per > 30000) per = 30000;
     pkt = (pkt == 2) ? 2 : (pkt == 3 ? 3 : 1);
+    uint8_t cf = (nParsed >= 9) ? (uint8_t)((cflags & 0x7F) | CFG_CTRL_VALID) : 0;
 
     RxRfConfig next = {(uint8_t)sf, (uint32_t)bw, (uint8_t)cr, (int8_t)pwr,
-                       (uint8_t)ocp, (uint16_t)pre, (uint32_t)per, (uint8_t)pkt};
+                       (uint8_t)ocp, (uint16_t)pre, (uint32_t)per, (uint8_t)pkt, cf};
     queueRxNewCfg(next, "CUSTOM CFG:");
   }
 }
@@ -499,6 +510,7 @@ static void handlePacket(int pktSize) {
   validRx++;
 
   uint8_t ecgCase = (hdr.flags >> 4) & 0x03;
+  uint8_t adrSt   = (hdr.flags >> 1) & 0x07;
   uint16_t hrX10 = 0, rrMs = 0, rmssdX10 = 0, sdnnX10 = 0, nWave = 0;
   uint16_t avgCurrMaX100 = 0, remHours = 0;
   const int16_t* wavePtr = nullptr;
@@ -539,6 +551,7 @@ static void handlePacket(int pktSize) {
   Serial.print(",\"node\":"); Serial.print(hdr.node_id);
   Serial.print(",\"mode\":"); Serial.print(hdr.mode);
   Serial.print(",\"case\":"); Serial.print(ecgCase);
+  Serial.print(",\"adr_st\":"); Serial.print(adrSt);
   Serial.print(",\"alg\":0,\"len\":"); Serial.print(idx);
   Serial.print(",\"dec_us\":0,\"rssi\":"); Serial.print(rssi);
   Serial.print(",\"snr\":"); Serial.print(snr, 1);
