@@ -25,6 +25,7 @@ struct AdrProfile {
   uint8_t  ocpMa;
   uint16_t preambleLen;
   uint32_t periodMs;
+  uint8_t  pktType; // 1 = 32B Vitals, 2 = 220B ECG, 3 = 8B Status
 };
 
 static inline const char* adrStateName(AdaptiveState s) {
@@ -157,7 +158,8 @@ public:
 
   // Decision Engine (Observe->Measure->Evaluate->Decide->Adapt->Verify)
   // batMode: 0=NORMAL, 1=ALERT, 2=POWER_SAVE, 3=CRITICAL
-  bool decide(uint8_t batMode, bool ecgAlert, AdaptiveState& outNext, AdrProfile& outProf) {
+  // curPktType: 1=32B Vitals, 2=220B ECG, 3=8B Status
+  bool decide(uint8_t batMode, bool ecgAlert, uint8_t curPktType, AdaptiveState& outNext, AdrProfile& outProf) {
     AdaptiveState next = state;
     rolledBack = false;
 
@@ -205,33 +207,66 @@ public:
     goodStreak = 0;
     badStreak  = 0;
     outNext    = next;
-    outProf    = profileFor(next, batMode);
+    outProf    = profileFor(next, batMode, curPktType);
     return true;
   }
 
-  // Adaptive Parameter Matrix cho SX1278 (Ra-02 433 MHz), da khoa theo tran pin
-  static AdrProfile profileFor(AdaptiveState s, uint8_t batMode) {
+  // Adaptive Parameter Matrix cho SX1278 (Ra-02 433 MHz), tach rieng QoS M1 (8B/32B) vs M2 (220B ECG):
+  //   - M2 (220B ECG): GIOI HAN SF <= 10 (ToA <= 1.9 s, KHONG BAO GIO len SF12/220B = 12.3s gay reset IWDG!)
+  //   - Graceful Degradation: khi M2 vao S4_RECOVERY / S0_ULTRA_LOW -> ha ve 32B Vitals de cuu song/pin!
+  static AdrProfile profileFor(AdaptiveState s, uint8_t batMode, uint8_t curPktType) {
     bool lowBat = (batMode == 2 || batMode == 3); // POWER_SAVE / CRITICAL
+    if (curPktType == 2) {
+      switch (s) {
+        case ADR_S0_ULTRA_LOW:
+          // Pin < 15%: Graceful Degradation -> bo 220B ve 32B Vitals de giu pin
+          return {10, 125000, 5, 10, 100, 10, 25000UL, 1};
+        case ADR_S1_NORMAL:
+          // Tin hieu rat tot: SF7/250k (ToA ~90 ms) -> ECG muot gan real-time, dong TB rat thap!
+          return lowBat
+            ? AdrProfile{7, 250000, 5, 10, 100, 8,  3000UL, 2}
+            : AdrProfile{7, 250000, 5, 10, 100, 8,  1500UL, 2};
+        case ADR_S2_ADAPTIVE:
+          // Tin hieu trung binh: SF8/125k (ToA ~420 ms) -> can bang muot & xuyen tuong
+          return lowBat
+            ? AdrProfile{8, 125000, 6, 14, 140, 10, 5000UL, 2}
+            : AdrProfile{8, 125000, 6, 14, 140, 10, 2500UL, 2};
+        case ADR_S3_ROBUST:
+          // Tin hieu yeu: tran an toan SF10/125k (ToA ~1.9 s < 8s timeout & < 10s IWDG)
+          return lowBat
+            ? AdrProfile{10, 125000, 6, 17, 180, 12, 8000UL, 2}
+            : AdrProfile{10, 125000, 7, 20, 240, 12, 4500UL, 2};
+        case ADR_S4_RECOVERY:
+        default:
+          // Mat song 5 goi: Graceful Degradation 220B -> 32B @ SF12/+20dBm de phuc hoi ket noi!
+          return lowBat
+            ? AdrProfile{12, 125000, 8, 17, 180, 12, 25000UL, 1}
+            : AdrProfile{12, 125000, 8, 20, 240, 12, 5000UL,  1};
+      }
+    }
+
+    // M1 (32B Vitals / 8B Status)
+    uint8_t keepPkt = (curPktType == 3) ? 3 : 1;
     switch (s) {
       case ADR_S0_ULTRA_LOW:
-        return {10, 125000, 5, 10, 100, 10, 25000UL};
+        return {10, 125000, 5, 10, 100, 10, 25000UL, keepPkt};
       case ADR_S1_NORMAL:
         return lowBat
-          ? AdrProfile{8, 125000, 5, 10, 100, 8,  18000UL}
-          : AdrProfile{8, 125000, 5, 10, 100, 8,  10000UL};
+          ? AdrProfile{8, 125000, 5, 10, 100, 8,  18000UL, keepPkt}
+          : AdrProfile{8, 125000, 5, 10, 100, 8,  10000UL, keepPkt};
       case ADR_S2_ADAPTIVE:
         return lowBat
-          ? AdrProfile{10, 125000, 6, 14, 140, 10, 18000UL}
-          : AdrProfile{10, 125000, 6, 14, 140, 10, 8000UL};
+          ? AdrProfile{10, 125000, 6, 14, 140, 10, 18000UL, keepPkt}
+          : AdrProfile{10, 125000, 6, 14, 140, 10, 8000UL,  keepPkt};
       case ADR_S3_ROBUST:
         return lowBat
-          ? AdrProfile{11, 125000, 7, 17, 180, 12, 20000UL}
-          : AdrProfile{12, 125000, 8, 20, 240, 12, 6000UL};
+          ? AdrProfile{11, 125000, 7, 17, 180, 12, 20000UL, keepPkt}
+          : AdrProfile{12, 125000, 8, 20, 240, 12, 6000UL,  keepPkt};
       case ADR_S4_RECOVERY:
       default:
         return lowBat
-          ? AdrProfile{12, 125000, 8, 17, 180, 12, 25000UL}
-          : AdrProfile{12, 125000, 8, 20, 240, 12, 4500UL};
+          ? AdrProfile{12, 125000, 8, 17, 180, 12, 25000UL, keepPkt}
+          : AdrProfile{12, 125000, 8, 20, 240, 12, 4500UL,  keepPkt};
     }
   }
 };

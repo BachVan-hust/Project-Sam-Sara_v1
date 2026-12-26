@@ -940,11 +940,11 @@ static void sendPacket() {
     AdaptiveState nextAdr = adrEngine.state;
     AdrProfile ap = {};
     bool emergencyAlert = ecgAlertNow || (curStatus == STATUS_NO_PULSE);
-    if (adrEngine.decide((uint8_t)curBatMode, emergencyAlert, nextAdr, ap)) {
+    if (adrEngine.decide((uint8_t)curBatMode, emergencyAlert, activeCfg.pktType, nextAdr, ap)) {
       TxRfConfig nextCfg = {
         ap.sf, ap.bwHz, ap.crDenom, ap.txPowerDbm, ap.ocpMa, ap.preambleLen,
         ap.periodMs, calcSafeAckWaitMs(ap.sf, ap.bwHz, ap.crDenom, ap.preambleLen),
-        ap.periodMs * 2UL + 1500UL, activeCfg.pktType
+        ap.periodMs * 2UL + 1500UL, ap.pktType
       };
       queueNewConfig(nextCfg, adrStateName(nextAdr));
     }
