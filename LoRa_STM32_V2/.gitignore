@@ -1,0 +1,18 @@
+# Python bytecode & cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# PlatformIO build artifacts (if generated locally)
+.pio/
+.pio_build/
+
+# Runtime logs & temp files
+logs/
+*.log
+~$*.docx
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/

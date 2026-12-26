@@ -1,0 +1,129 @@
+// =============================================================================
+//  lora_stm32_proto.h - Dinh dang goi tin LoRa 433 MHz dung chung F412 TX & F103 RX
+// =============================================================================
+#pragma once
+#include <stdint.h>
+#include <stddef.h>
+
+#define LORA_STM32_MAGIC      0x3153524Cu  // "LRS1"
+#define LORA_STM32_VERSION    1
+
+#define LORA_FREQ_HZ          433000000L
+#define LORA_SYNC_WORD        0x34
+#define LORA_TX_POWER_DBM     20           // +20 dBm MAX (PA_BOOST + PA_DAC 0x87 + OCP 240 mA)
+#define LORA_PREAMBLE_LEN     12           // 12 ky tu preamble -> khoa tin hieu yeu tot hon
+#define LORA_OCP_MA           240          // Gioi han dong PA toi da cua SX1278
+
+enum Stm32LoraMode : uint8_t {
+  MODE_LONG_RANGE  = 1,  // MAX_RANGE : SF12, BW 125 kHz, CR 4/8, +20 dBm (32 B)
+  MODE_FAST_TEST   = 2,  // MAX_ECG   : SF10, BW 125 kHz, CR 4/8, +20 dBm (220 B ECG)
+  MODE_ULTRA_RANGE = 3,  // ULTRA_62K : SF12, BW 62.5 kHz, CR 4/8, +20 dBm (32 B)
+};
+
+#define LORA_FAST_SAMPLES     96
+
+// Thong so Pin laptop Lenovo Legion 5 (4-cell Li-Po 4S1P)
+//   - Ban 80 Wh (mac dinh): LEGION5_BAT_MWH = 80000UL (15.44 V, ~5182 mAh)
+//   - Ban 60 Wh           : doi thanh 60000UL         (15.36 V, ~3910 mAh)
+#define LEGION5_BAT_WH        80
+#define LEGION5_BAT_MWH       80000UL
+#define LEGION5_SUPPLY_MV     5000UL
+#define LEGION5_EFF_PCT       85UL
+
+#pragma pack(push, 1)
+struct Stm32LoraHeader {
+  uint32_t magic;
+  uint8_t  version;
+  uint8_t  mode;
+  uint8_t  node_id;
+  uint8_t  flags;
+  uint32_t seq;
+  uint32_t tx_uptime_ms;
+};
+
+struct Stm32LongRangePkt {
+  Stm32LoraHeader hdr;
+  uint16_t hr_bpm_x10;
+  uint16_t rr_ms;
+  uint16_t rmssd_x10;
+  uint16_t sdnn_x10;
+  uint16_t vbat_mv;
+  uint16_t avg_curr_ma_x100;  // Dong tieu thu TB tinh tren STM32 (0.01 mA)
+  uint16_t rem_hours;         // Thoi gian su dung con lai tu pin Legion 5 (gio)
+  uint16_t crc16;
+};
+
+struct Stm32FastTestPkt {
+  Stm32LoraHeader hdr;
+  uint16_t hr_bpm_x10;
+  uint16_t rr_ms;
+  uint16_t avg_curr_ma_x100;  // Dong tieu thu TB tinh tren STM32 (0.01 mA)
+  uint16_t rem_hours;         // Thoi gian su dung con lai tu pin Legion 5 (gio)
+  uint16_t n_samples;
+  int16_t  samples[LORA_FAST_SAMPLES];
+  uint16_t crc16;
+};
+
+#define LORA_ACK_MAGIC     0x41434B31UL  // "ACK1"
+#define LORA_CFG_MAGIC     0x43464731UL  // "CFG1" - dong bo thong so RF qua song LoRa
+#define LORA_CFG_ACK_MAGIC 0x434B4131UL  // "CKA1" - xac nhan da nhan cau hinh moi
+#define LORA_STATUS_MAGIC  0x5354U       // "ST"   - goi trang thai sieu gon 8 B
+
+enum PatientStatus : uint8_t {
+  STATUS_ALIVE    = 0,  // Co nhip tim hop le
+  STATUS_LEAD_OFF = 1,  // Tuot dien cuc (khong phai mat nhip!)
+  STATUS_NO_PULSE = 2,  // Dien cuc bam nhung mat dinh R keo dai (canh bao khan)
+};
+
+// Goi sieu gon 8 B: giam 50% ToA o SF12 so voi goi 32 B (1.32 s vs 2.63 s)
+struct Stm32StatusPkt {
+  uint16_t magic;    // LORA_STATUS_MAGIC (0x5354)
+  uint16_t seq;      // So thu tu goi (0..65535)
+  uint8_t  status;   // PatientStatus (0=ALIVE, 1=LEAD_OFF, 2=NO_PULSE)
+  uint8_t  bat_pct;  // Phan tram pin TX (0..100)
+  uint16_t crc16;    // CRC16-CCITT
+};
+
+struct Stm32AckPkt {
+  uint32_t magic;
+  uint32_t seq;
+};
+
+struct Stm32CfgPkt {
+  uint32_t magic;        // LORA_CFG_MAGIC
+  uint8_t  sf;           // 7..12
+  uint8_t  cr_denom;     // 5..8
+  uint8_t  tx_power_dbm; // 2..20
+  uint8_t  ocp_ma;       // 45..240
+  uint8_t  preamble_len; // 6..20
+  uint8_t  pkt_type;     // 1 = 32B Vitals, 2 = 220B ECG, 3 = 8B Status
+  uint16_t bw_khz_x10;   // 625 (62.5k), 1250 (125k), 2500 (250k), 5000 (500k)
+  uint16_t period_ms;    // 400..30000
+  uint16_t crc16;
+};
+
+struct Stm32CfgAckPkt {
+  uint32_t magic;        // LORA_CFG_ACK_MAGIC
+  uint16_t cfg_crc16;
+  uint16_t crc16;
+};
+#pragma pack(pop)
+
+static_assert(sizeof(Stm32LoraHeader)   == 16, "Stm32LoraHeader phai la 16 B");
+static_assert(sizeof(Stm32LongRangePkt) == 32, "Stm32LongRangePkt phai la 32 B");
+static_assert(sizeof(Stm32FastTestPkt)  == 220, "Stm32FastTestPkt phai la 220 B");
+static_assert(sizeof(Stm32StatusPkt)    == 8,  "Stm32StatusPkt phai la 8 B");
+static_assert(sizeof(Stm32AckPkt)       == 8,  "Stm32AckPkt phai la 8 B");
+static_assert(sizeof(Stm32CfgPkt)       == 16, "Stm32CfgPkt phai la 16 B");
+static_assert(sizeof(Stm32CfgAckPkt)    == 8,  "Stm32CfgAckPkt phai la 8 B");
+
+static inline uint16_t stm32Crc16(const uint8_t* d, size_t n) {
+  uint16_t crc = 0xFFFF;
+  while (n--) {
+    crc ^= (uint16_t)(*d++) << 8;
+    for (int i = 0; i < 8; i++) {
+      crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
+    }
+  }
+  return crc;
+}

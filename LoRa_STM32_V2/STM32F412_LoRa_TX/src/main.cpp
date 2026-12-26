@@ -1,0 +1,1082 @@
+// =============================================================================
+//  STM32F412_LoRa_TX - LowPower V2 + OTA (TIM2 500 Hz DMA + ecg_dsp + LoRa OTA)
+//  Nap qua ST-Link V2. Dieu khien qua Serial 115200 (USART1 PA9/PA10 / USB-CDC):
+//    '1' = Mode 1 (MAX_RANGE : SF12, BW 125 kHz, CR 4/8, +20 dBm, 32 B / 4.5 s)
+//    '2' = Mode 2 (MAX_ECG   : SF10, BW 125 kHz, CR 4/8, +20 dBm, 220 B / 4.0 s)
+//    '3' = Mode 3 (ULTRA_62K : SF12, BW 62.5 kHz, CR 4/8, +20 dBm, 32 B / 8.5 s)
+// =============================================================================
+#include <Arduino.h>
+#include <IWatchdog.h>
+#include "pins_f412.h"
+#include "lora_stm32_proto.h"
+#include "sx1278_softspi_tx.h"
+#include "adaptive_lora_engine.h"
+#include "ecg_dsp.h"
+
+#define LED_ON  HIGH
+#define LED_OFF LOW
+
+static Sx1278SoftSpi lora(PIN_LORA_SCK, PIN_LORA_MISO, PIN_LORA_MOSI, PIN_LORA_NSS, PIN_LORA_RST);
+static bool     loraReady = false;
+static bool     autoLeadOff = true;           // Mac dinh ON: doc chan LO-/LO+ that (PC0/PC14)
+static uint8_t  curStatus   = STATUS_ALIVE;   // 0=ALIVE, 1=LEAD_OFF, 2=NO_PULSE
+
+// =============================================================================
+//  Module ECG Chuyen Sau (LowPower V2):
+//  - Phan cung TIM2 (500.0 Hz chuan xac) -> ADC1_IN12 (PC2) -> DMA2_Stream0
+//  - Bo loc ecg_dsp @ 500 Hz: Notch 50Hz (Q=20) + HPF 0.67Hz + LPF 40Hz
+//  - Pan-Tompkins Bandpass 5-15Hz (QrsDetector) + HrvStats (HR, RR, SDNN, RMSSD)
+//  - Lay mau Zero-CPU ca khi dang ngu __WFI() va trong luc phat LoRa!
+// =============================================================================
+static ADC_HandleTypeDef hadcEcg = {};
+static DMA_HandleTypeDef hdmaEcg = {};
+static TIM_HandleTypeDef htimEcg = {};
+static constexpr uint16_t ECG_DMA_LEN  = 200; // 2 nua x 100 mau = 200 ms @ 500 Hz
+static constexpr uint16_t ECG_DMA_HALF = 100;
+static uint16_t           ecgDmaBuf[ECG_DMA_LEN] = {0};
+static volatile uint8_t   ecgDmaMask   = 0;
+static bool               ecgDmaReady  = false;
+
+static ecg::PreFilter   ecgPre;
+static ecg::QrsDetector ecgQrs;
+static ecg::HrvStats    ecgHrv;
+
+static int16_t  ecgRing[LORA_FAST_SAMPLES] = {0};
+static uint16_t ecgRingHead     = 0;
+static uint8_t  ecgDecimCnt     = 0;
+static uint32_t ecgLastBeatMs   = 0;
+static uint16_t realHrX10       = 0;
+static uint16_t realRrMs        = 0;
+static uint16_t realRmssdX10    = 0;
+static uint16_t realSdnnX10     = 0;
+static bool     realLeadOff     = false;
+
+extern "C" void DMA2_Stream0_IRQHandler(void) {
+  HAL_DMA_IRQHandler(&hdmaEcg);
+}
+
+extern "C" void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef* hadc) {
+  if (hadc->Instance == ADC1) ecgDmaMask |= 0x01;
+}
+
+extern "C" void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef* hadc) {
+  if (hadc->Instance == ADC1) ecgDmaMask |= 0x02;
+}
+
+static bool initEcgTimerAdcDma500Hz() {
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+  __HAL_RCC_ADC1_CLK_ENABLE();
+  __HAL_RCC_DMA2_CLK_ENABLE();
+  __HAL_RCC_TIM2_CLK_ENABLE();
+
+  // PC2 -> ADC1_IN12 (Analog, No Pull)
+  GPIO_InitTypeDef gpio = {};
+  gpio.Pin  = GPIO_PIN_2;
+  gpio.Mode = GPIO_MODE_ANALOG;
+  gpio.Pull = GPIO_NOPULL;
+  HAL_GPIO_Init(GPIOC, &gpio);
+
+  // DMA2_Stream0 Channel 0 -> ADC1 Circular Ping-Pong
+  hdmaEcg.Instance                 = DMA2_Stream0;
+  hdmaEcg.Init.Channel             = DMA_CHANNEL_0;
+  hdmaEcg.Init.Direction           = DMA_PERIPH_TO_MEMORY;
+  hdmaEcg.Init.PeriphInc           = DMA_PINC_DISABLE;
+  hdmaEcg.Init.MemInc              = DMA_MINC_ENABLE;
+  hdmaEcg.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
+  hdmaEcg.Init.MemDataAlignment    = DMA_MDATAALIGN_HALFWORD;
+  hdmaEcg.Init.Mode                = DMA_CIRCULAR;
+  hdmaEcg.Init.Priority            = DMA_PRIORITY_HIGH;
+  hdmaEcg.Init.FIFOMode            = DMA_FIFOMODE_DISABLE;
+  if (HAL_DMA_Init(&hdmaEcg) != HAL_OK) return false;
+  __HAL_LINKDMA(&hadcEcg, DMA_Handle, hdmaEcg);
+
+  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+
+  // ADC1 12-bit kich boi canh len TIM2_TRGO (PCLK2 <= 100 MHz -> DIV4 <= 25 MHz)
+  hadcEcg.Instance                   = ADC1;
+  hadcEcg.Init.ClockPrescaler        = ADC_CLOCK_SYNC_PCLK_DIV4;
+  hadcEcg.Init.Resolution            = ADC_RESOLUTION_12B;
+  hadcEcg.Init.ScanConvMode          = DISABLE;
+  hadcEcg.Init.ContinuousConvMode    = DISABLE;
+  hadcEcg.Init.DiscontinuousConvMode = DISABLE;
+  hadcEcg.Init.ExternalTrigConvEdge  = ADC_EXTERNALTRIGCONVEDGE_RISING;
+  hadcEcg.Init.ExternalTrigConv      = ADC_EXTERNALTRIGCONV_T2_TRGO;
+  hadcEcg.Init.DataAlign             = ADC_DATAALIGN_RIGHT;
+  hadcEcg.Init.NbrOfConversion       = 1;
+  hadcEcg.Init.DMAContinuousRequests = ENABLE;
+  hadcEcg.Init.EOCSelection          = ADC_EOC_SINGLE_CONV;
+  if (HAL_ADC_Init(&hadcEcg) != HAL_OK) return false;
+
+  ADC_ChannelConfTypeDef ch = {};
+  ch.Channel      = ADC_CHANNEL_12; // PC2
+  ch.Rank         = 1;
+  ch.SamplingTime = ADC_SAMPLETIME_84CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadcEcg, &ch) != HAL_OK) return false;
+
+  // TIM2 tinh dong tu PCLK1 -> dung 500.000 Hz bat ke 100 MHz hay 16 MHz!
+  uint32_t pclk1  = HAL_RCC_GetPCLK1Freq();
+  uint32_t timClk = (RCC->CFGR & RCC_CFGR_PPRE1) ? (pclk1 * 2UL) : pclk1;
+  uint32_t psc    = (timClk >= 100000UL) ? (timClk / 100000UL - 1UL) : 0UL;
+  htimEcg.Instance               = TIM2;
+  htimEcg.Init.Prescaler         = psc;
+  htimEcg.Init.CounterMode       = TIM_COUNTERMODE_UP;
+  htimEcg.Init.Period            = 200UL - 1UL; // 100 kHz / 200 = 500.0 Hz
+  htimEcg.Init.ClockDivision     = TIM_CLOCKDIVISION_DIV1;
+  htimEcg.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  if (HAL_TIM_Base_Init(&htimEcg) != HAL_OK) return false;
+
+  TIM_MasterConfigTypeDef mcfg = {};
+  mcfg.MasterOutputTrigger = TIM_TRGO_UPDATE;
+  mcfg.MasterSlaveMode     = TIM_MASTERSLAVEMODE_DISABLE;
+  if (HAL_TIMEx_MasterConfigSynchronization(&htimEcg, &mcfg) != HAL_OK) return false;
+
+  if (HAL_ADC_Start_DMA(&hadcEcg, (uint32_t*)ecgDmaBuf, ECG_DMA_LEN) != HAL_OK) return false;
+  if (HAL_TIM_Base_Start(&htimEcg) != HAL_OK) return false;
+  return true;
+}
+
+static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) {
+  uint32_t now = millis();
+  for (uint16_t i = 0; i < count; i++) {
+    // Quy doi ADC 12-bit sang mV quanh 0 (-1650..+1650 mV) cho ecg_dsp
+    float xMv = ((float)samples[i] - 2048.0f) * (3300.0f / 4095.0f);
+    float afterNotch = 0.0f;
+    float filtered   = ecgPre.step(xMv, &afterNotch);
+
+    // Giam tan 5:1 (500 Hz -> 100 Hz) luu vao ring buffer 96 mau (~0.96 s)
+    if (++ecgDecimCnt >= 5U) {
+      ecgDecimCnt = 0;
+      float scaled = filtered * 2.0f;
+      if (scaled > 32000.0f) scaled = 32000.0f;
+      if (scaled < -32000.0f) scaled = -32000.0f;
+      ecgRing[ecgRingHead] = (int16_t)scaled;
+      ecgRingHead = (uint16_t)((ecgRingHead + 1U) % LORA_FAST_SAMPLES);
+    }
+
+    if (!loOff && ecgQrs.step(afterNotch)) {
+      float rr = ecgQrs.lastRR();
+      if (rr >= 300.0f && rr <= 2000.0f) {
+        ecgHrv.addRR(rr);
+        ecgLastBeatMs = now;
+      }
+    }
+  }
+}
+
+static void sampleRealEcgIfDue() {
+  if (!ecgDmaReady) return;
+  uint8_t mask = ecgDmaMask;
+  if (mask == 0) return;
+  ecgDmaMask &= (uint8_t)(~mask);
+
+  bool loOff = autoLeadOff &&
+               ((digitalRead(PIN_ECG_LO_M) == HIGH) || (digitalRead(PIN_ECG_LO_P) == HIGH));
+  bool prevLo = realLeadOff;
+  realLeadOff = loOff;
+
+  if (loOff) {
+    if (!prevLo) {
+      ecgPre.reset();
+      ecgQrs.reset();
+      ecgHrv.reset();
+      ecgLastBeatMs = 0;
+    }
+    realHrX10 = 0; realRrMs = 0; realRmssdX10 = 0; realSdnnX10 = 0;
+    curStatus = STATUS_LEAD_OFF;
+  }
+
+  if (mask & 0x01) processEcgHalf(&ecgDmaBuf[0], ECG_DMA_HALF, loOff);
+  if (mask & 0x02) processEcgHalf(&ecgDmaBuf[ECG_DMA_HALF], ECG_DMA_HALF, loOff);
+
+  if (loOff) return;
+
+  float bpm   = ecgHrv.bpm();
+  float rr    = ecgHrv.lastRR();
+  float sdnn  = ecgHrv.sdnn();
+  float rmssd = ecgHrv.rmssd();
+
+  realHrX10    = (bpm > 0.0f) ? (uint16_t)(bpm * 10.0f + 0.5f) : 0;
+  realRrMs     = (rr  > 0.0f) ? (uint16_t)(rr + 0.5f) : 0;
+  realSdnnX10  = (sdnn  >= 0.0f) ? (uint16_t)(sdnn  * 10.0f + 0.5f) : 0;
+  realRmssdX10 = (rmssd >= 0.0f) ? (uint16_t)(rmssd * 10.0f + 0.5f) : 0;
+
+  if (ecgLastBeatMs > 0 && (millis() - ecgLastBeatMs) > 3500UL) {
+    realHrX10 = 0; realRrMs = 0;
+    curStatus = STATUS_NO_PULSE;
+  } else {
+    curStatus = STATUS_ALIVE;
+  }
+}
+
+static void serviceStatusLed() {
+  sampleRealEcgIfDue();
+  // Nhap nhay LED PB2 bao trang thai module LoRa (chay duoc ca trong luc cho TX/ACK):
+  //   - loraReady == true  : nhap nhay 1 s / lan (sang 150 ms)
+  //   - loraReady == false : nhap nhay 3 s / lan (sang 150 ms)
+  static uint32_t lastLedCycleMs = 0;
+  uint32_t blinkPeriodMs = loraReady ? 1000UL : 3000UL;
+  uint32_t ledPhase = millis() - lastLedCycleMs;
+  if (ledPhase >= blinkPeriodMs) {
+    lastLedCycleMs = millis();
+    ledPhase = 0;
+  }
+  digitalWrite(PIN_STATUS_LED, (ledPhase < 150UL) ? LED_ON : LED_OFF);
+}
+static uint8_t  curMode   = MODE_LONG_RANGE; // Mac dinh Mode 1 MAX_RANGE (SF12/125kHz/CR4_8/+20dBm)
+static uint32_t seq       = 1;
+static uint32_t lastAckMs = 0;
+static uint8_t  missedAckStreak = 0;
+static constexpr uint8_t MAX_MISSED_ACK_FALLBACK = 5;
+
+// Quan ly pin 4 Mode (NORMAL / ALERT / POWER_SAVE / CRITICAL) co tre (hysteresis)
+enum BatteryPowerMode : uint8_t {
+  BAT_MODE_NORMAL     = 0,  // Pin > 30%, ECG binh thuong -> SF10/125k/+14dBm/32B/10s
+  BAT_MODE_ALERT      = 1,  // Bat thuong ECG / Lead-off -> SF12/125k/+20dBm/220B/4.5s
+  BAT_MODE_POWER_SAVE = 2,  // Pin 15-30% -> SF10/125k/+14dBm/32B/30s
+  BAT_MODE_CRITICAL   = 3,  // Pin < 15%  -> SF12/125k/+20dBm/32B/30s (bao khan)
+};
+static bool             autoBatMgr  = false;  // Phim 'a' bat/tat Auto Battery Manager
+static bool             adrEnabled  = false;  // Phim 'd' bat/tat Adaptive ADR Engine (S0..S4)
+static AdaptiveLoraEngine adrEngine;
+static bool             stopModeManual = false; // Phim 'p' bat/tat STOP Mode thu cong
+static bool             rtcReady    = false;
+static uint32_t         lastSleptStopMs = 0;  // So ms ngu STOP trong chu ky vua qua
+static uint16_t         lastVbatMv  = 3300;   // Dien ap VBAT / VDDA do duoc (mV)
+static BatteryPowerMode curBatMode  = BAT_MODE_NORMAL;
+static uint8_t          lastBatPct  = 100;
+static bool             ecgAlertNow = false;
+
+struct TxRfConfig {
+  uint8_t  sf;
+  uint32_t bwHz;
+  uint8_t  crDenom;
+  int8_t   txPowerDbm;
+  uint8_t  ocpMa;
+  uint16_t preambleLen;
+  uint32_t periodMs;
+  uint16_t ackWaitMs;
+  uint32_t ackTimeoutMs;
+  uint8_t  pktType; // 1 = 32B Vitals, 2 = 220B ECG
+};
+
+static TxRfConfig activeCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, 1};
+static TxRfConfig pendingCfg = activeCfg;
+static bool       hasPendingCfg = false;
+static uint8_t    pendingRetries = 0;
+static char       cmdBuf[64];
+static uint8_t    cmdLen = 0;
+
+static void buildCfgPkt(const TxRfConfig& c, Stm32CfgPkt& p) {
+  p.magic        = LORA_CFG_MAGIC;
+  p.sf           = c.sf;
+  p.cr_denom     = c.crDenom;
+  p.tx_power_dbm = (uint8_t)c.txPowerDbm;
+  p.ocp_ma       = c.ocpMa;
+  p.preamble_len = (uint8_t)c.preambleLen;
+  p.pkt_type     = c.pktType;
+  p.bw_khz_x10   = (uint16_t)(c.bwHz / 100UL);
+  p.period_ms    = (uint16_t)c.periodMs;
+  p.crc16        = stm32Crc16((const uint8_t*)&p, sizeof(p) - 2);
+}
+
+static bool parseCfgPkt(const uint8_t* buf, uint8_t len, TxRfConfig& out, uint16_t& outCrc) {
+  if (len != sizeof(Stm32CfgPkt)) return false;
+  Stm32CfgPkt p;
+  memcpy(&p, buf, sizeof(p));
+  if (p.magic != LORA_CFG_MAGIC) return false;
+  uint16_t calc = stm32Crc16((const uint8_t*)&p, sizeof(p) - 2);
+  if (calc != p.crc16) return false;
+  outCrc = p.crc16;
+  out.sf           = (p.sf < 7) ? 7 : (p.sf > 12 ? 12 : p.sf);
+  out.crDenom      = (p.cr_denom < 5) ? 5 : (p.cr_denom > 8 ? 8 : p.cr_denom);
+  out.txPowerDbm   = (int8_t)((p.tx_power_dbm < 2) ? 2 : (p.tx_power_dbm > 20 ? 20 : p.tx_power_dbm));
+  out.ocpMa        = (p.ocp_ma < 45) ? 45 : (p.ocp_ma > 240 ? 240 : p.ocp_ma);
+  out.preambleLen  = (p.preamble_len < 6) ? 6 : (p.preamble_len > 20 ? 20 : p.preamble_len);
+  out.pktType      = (p.pkt_type == 2) ? 2 : (p.pkt_type == 3 ? 3 : 1);
+  out.bwHz         = (uint32_t)p.bw_khz_x10 * 100UL;
+  if (out.bwHz <= 62500) out.bwHz = 62500;
+  else if (out.bwHz <= 125000) out.bwHz = 125000;
+  else if (out.bwHz <= 250000) out.bwHz = 250000;
+  else out.bwHz = 500000;
+  out.periodMs     = (p.period_ms < 400) ? 400UL : (p.period_ms > 30000 ? 30000UL : (uint32_t)p.period_ms);
+  out.ackWaitMs    = 0;
+  out.ackTimeoutMs = out.periodMs * 2UL + 1500UL;
+  return true;
+}
+
+static void queueNewConfig(const TxRfConfig& nextCfg, const char* label) {
+  if (!loraReady) {
+    activeCfg = nextCfg;
+    curMode = (activeCfg.pktType == 2) ? MODE_FAST_TEST : MODE_LONG_RANGE;
+    Serial.print("# [F412 TX] "); Serial.print(label);
+    Serial.println(" (NO_LORA - chi luu RAM)");
+    return;
+  }
+  pendingCfg = nextCfg;
+  hasPendingCfg = true;
+  pendingRetries = 3;
+  Serial.print("# [F412 TX] "); Serial.print(label);
+  Serial.println(" -> Dang gui ban tin CFG1 sang RX truoc khi doi...");
+}
+
+// Mo hinh uoc luong dong tieu thu & pin Laptop Lenovo Legion 5 (truc tiep tren STM32F412)
+static constexpr float I_MCU_100MHZ_MA = 35.0f;   // STM32F412RET6 chay 100 MHz Active
+static constexpr float I_MCU_WFI_MA    = 6.0f;    // STM32F412 ngu nhe __WFI() giua 2 goi
+static constexpr float I_MCU_STOP_MA   = 0.045f;  // STM32F412 STOP Mode (LP reg, giu RAM ~45 uA)
+static constexpr float I_ECG_ACTIVE_MA = 0.17f;   // AD8232 Active (~170 uA, < 1 uA khi SDN=LOW)
+static constexpr float I_UART_LDO_MA   = 1.5f;    // USART1 + LDO tinh
+static constexpr float I_LED_MA        = 2.5f;    // LED bao trang thai
+static constexpr float I_LORA_TX20_MA  = 120.0f;  // SX1278 PA_BOOST +20 dBm
+static constexpr float I_LORA_RX_MA    = 11.0f;   // SX1278 RX cho ACK
+static constexpr float I_LORA_SLEEP_MA = 0.0002f; // SX1278 Sleep (~0.2 uA)
+static bool            ecgPowerOn      = true;
+
+static RTC_HandleTypeDef hrtcStop = {};
+static volatile bool     rtcWakeFlag = false;
+
+extern "C" void RTC_WKUP_IRQHandler(void) {
+  HAL_RTCEx_WakeUpTimerIRQHandler(&hrtcStop);
+}
+
+extern "C" void HAL_RTCEx_WakeUpTimerEventCallback(RTC_HandleTypeDef* /*hrtc*/) {
+  rtcWakeFlag = true;
+}
+
+static bool initRtcWakeup() {
+  __HAL_RCC_PWR_CLK_ENABLE();
+  HAL_PWR_EnableBkUpAccess();
+
+  RCC_OscInitTypeDef osc = {};
+  osc.OscillatorType = RCC_OSCILLATORTYPE_LSI;
+  osc.LSIState       = RCC_LSI_ON;
+  if (HAL_RCC_OscConfig(&osc) != HAL_OK) return false;
+
+  RCC_PeriphCLKInitTypeDef pclk = {};
+  pclk.PeriphClockSelection = RCC_PERIPHCLK_RTC;
+  pclk.RTCClockSelection    = RCC_RTCCLKSOURCE_LSI;
+  if (HAL_RCCEx_PeriphCLKConfig(&pclk) != HAL_OK) return false;
+
+  __HAL_RCC_RTC_ENABLE();
+  hrtcStop.Instance            = RTC;
+  hrtcStop.Init.HourFormat     = RTC_HOURFORMAT_24;
+  hrtcStop.Init.AsynchPrediv   = 127;
+  hrtcStop.Init.SynchPrediv    = 249;
+  hrtcStop.Init.OutPut         = RTC_OUTPUT_DISABLE;
+  if (HAL_RTC_Init(&hrtcStop) != HAL_OK) return false;
+
+  HAL_NVIC_SetPriority(RTC_WKUP_IRQn, 2, 0);
+  HAL_NVIC_EnableIRQ(RTC_WKUP_IRQn);
+  return true;
+}
+
+static uint32_t enterStopSliceMs(uint32_t sliceMs) {
+  if (!rtcReady || sliceMs < 100UL) return 0UL;
+  if (sliceMs > 4000UL) sliceMs = 4000UL; // Luon < IWatchdog 10s de khong bao gio reset!
+
+  Serial.flush();
+  rtcWakeFlag = false;
+  // LSI ~32 kHz / 16 = 2000 Hz -> 2 tick / ms
+  uint32_t ticks = sliceMs * 2UL;
+  if (ticks > 0xFFFFUL) ticks = 0xFFFFUL;
+
+  HAL_RTCEx_DeactivateWakeUpTimer(&hrtcStop);
+  if (HAL_RTCEx_SetWakeUpTimer_IT(&hrtcStop, ticks, RTC_WAKEUPCLOCK_RTCCLK_DIV16) != HAL_OK) {
+    return 0UL;
+  }
+
+  if (ecgDmaReady) HAL_TIM_Base_Stop(&htimEcg);
+  HAL_SuspendTick();
+  HAL_PWR_EnterSTOPMode(PWR_LOWPOWERREGULATOR_ON, PWR_STOPENTRY_WFI);
+  HAL_RTCEx_DeactivateWakeUpTimer(&hrtcStop);
+  SystemClock_Config(); // Khoi phuc PLL sau STOP de USART1 115200 & millis() khong sai
+  HAL_ResumeTick();
+  if (ecgDmaReady) HAL_TIM_Base_Start(&htimEcg);
+  IWatchdog.reload();
+  return rtcWakeFlag ? sliceMs : 0UL;
+}
+
+static bool shouldUseStopMode() {
+  if (!rtcReady || hasPendingCfg) return false;
+  if (stopModeManual) return true;
+  if (autoBatMgr && curBatMode != BAT_MODE_ALERT) return true;
+  return false;
+}
+
+static void setEcgSensorPower(bool on) {
+  ecgPowerOn = on;
+#if (PIN_ECG_SDN >= 0)
+  digitalWrite(PIN_ECG_SDN, on ? HIGH : LOW); // LOW = tat AD8232 (< 1 uA)
+#endif
+}
+
+// =============================================================================
+//  Clock Gating & Unused GPIO Analog Gating (hoc tu LoRa_STM32_LowPower_72h_V1)
+//  - Giu nguyen toan bo chan trong pins_f412.h va SWD (PA13/PA14)!
+//  - Tat clock cac ngoai vi du & dat LPENR de __WFI() tu dong cat clock.
+// =============================================================================
+static void configureClockAndGpioGating() {
+  __HAL_RCC_GPIOA_CLK_ENABLE();
+  __HAL_RCC_GPIOB_CLK_ENABLE();
+  __HAL_RCC_GPIOC_CLK_ENABLE();
+
+  GPIO_InitTypeDef g = {};
+  g.Mode = GPIO_MODE_ANALOG;
+  g.Pull = GPIO_NOPULL;
+
+  // GPIOA: giu PA0(NSS), PA6(MISO), PA7(MOSI), PA9/PA10(USART1), PA11/PA12(USB), PA13/PA14(SWD)
+  uint32_t keepA = GPIO_PIN_0 | GPIO_PIN_6 | GPIO_PIN_7 |
+                   GPIO_PIN_9 | GPIO_PIN_10 | GPIO_PIN_11 | GPIO_PIN_12 |
+                   GPIO_PIN_13 | GPIO_PIN_14;
+  g.Pin = (~keepA) & 0xFFFFu;
+  HAL_GPIO_Init(GPIOA, &g);
+
+  // GPIOB: giu PB2(LED), PB3(SCK), PB6/PB7(I2C1 INA219), PB12(DIO0), PB14(RST)
+  uint32_t keepB = GPIO_PIN_2 | GPIO_PIN_3 | GPIO_PIN_6 | GPIO_PIN_7 |
+                   GPIO_PIN_12 | GPIO_PIN_14;
+  g.Pin = (~keepB) & 0xFFFFu;
+  HAL_GPIO_Init(GPIOB, &g);
+
+  // GPIOC: giu PC0(LO-), PC2(ECG_OUT), PC13(LED board), PC14(LO+)
+  uint32_t keepC = GPIO_PIN_0 | GPIO_PIN_2 | GPIO_PIN_13 | GPIO_PIN_14;
+  g.Pin = (~keepC) & 0xFFFFu;
+  HAL_GPIO_Init(GPIOC, &g);
+
+  // Tat clock cac ngoai vi khong dung (TX dung SoftSPI nen SPI1/2/3 tat het!)
+#if !defined(USBCON)
+  __HAL_RCC_USB_OTG_FS_CLK_DISABLE();
+#endif
+  __HAL_RCC_SPI1_CLK_DISABLE();
+  __HAL_RCC_SPI2_CLK_DISABLE();
+  __HAL_RCC_SPI3_CLK_DISABLE();
+  __HAL_RCC_I2C2_CLK_DISABLE();
+  __HAL_RCC_I2C3_CLK_DISABLE();
+  __HAL_RCC_USART2_CLK_DISABLE();
+  __HAL_RCC_USART6_CLK_DISABLE();
+  // Giu TIM2 + ADC1 + DMA2 chay ngam Zero-CPU 500 Hz khi CPU vao __WFI()!
+
+  // Sleep-Mode Clock Gating (LPENR): tu cat clock ngoai vi du, giu TIM2/ADC1/DMA2
+  RCC->AHB1LPENR = RCC_AHB1LPENR_GPIOALPEN | RCC_AHB1LPENR_GPIOBLPEN |
+                   RCC_AHB1LPENR_GPIOCLPEN | RCC_AHB1LPENR_SRAM1LPEN |
+                   RCC_AHB1LPENR_DMA2LPEN;
+#if defined(USBCON)
+  RCC->AHB2LPENR = RCC_AHB2LPENR_OTGFSLPEN;
+#else
+  RCC->AHB2LPENR = 0;
+#endif
+  RCC->APB1LPENR = RCC_APB1LPENR_PWRLPEN | RCC_APB1LPENR_TIM2LPEN;
+  RCC->APB2LPENR = RCC_APB2LPENR_SYSCFGLPEN | RCC_APB2LPENR_USART1LPEN |
+                   RCC_APB2LPENR_ADC1LPEN;
+}
+
+// Doc nhanh dien ap pin that tren PA0 (cau phan ap 470k + 470k -> nhan 2)
+// Tu nhan dien neu chua han cau phan ap thi giu mac dinh 3300 mV
+static void sampleVbatMvIfConnected() {
+#if (PIN_VBAT_ADC >= 0)
+  uint32_t raw = (uint32_t)analogRead(PIN_VBAT_ADC); // 0..1023 (10-bit mac dinh Arduino)
+  uint32_t mv  = (raw * 3300UL * 2UL) / 1023UL;
+  if (mv >= 3000UL && mv <= 4500UL) {
+    lastVbatMv = (uint16_t)mv;
+    // Quy doi gan dung Li-Po 1S: 3.30V=0%, 4.20V=100%
+    uint32_t pct = (mv <= 3300UL) ? 0UL : (mv >= 4200UL ? 100UL : ((mv - 3300UL) * 100UL) / 900UL);
+    lastBatPct = (uint8_t)pct;
+  } else {
+    lastVbatMv = 3300;
+  }
+#else
+  lastVbatMv = 3300;
+#endif
+}
+
+static float getTxCurrentMa(int8_t pwrDbm) {
+  if (pwrDbm >= 18) return I_LORA_TX20_MA;
+  if (pwrDbm >= 14) return 90.0f;
+  if (pwrDbm >= 10) return 55.0f;
+  return 35.0f;
+}
+
+static uint16_t lastAvgCurrMaX100 = 6200;   // 0.01 mA (vd 6200 = 62.00 mA)
+static float    lastPowerBatMw    = 364.7f; // Cong suat rut tu pin Legion 5 (mW)
+static float    consumedMwh       = 0.0f;   // Nang luong da dung (mWh)
+static uint16_t lastRemHours      = 219;    // Thoi gian su dung con lai (gio)
+static uint32_t lastPowerCalcMs   = 0;
+
+static uint32_t getModePeriodMs(uint8_t /*mode*/) {
+  return activeCfg.periodMs;
+}
+
+static uint32_t getAckTimeoutMs(uint8_t /*mode*/) {
+  return activeCfg.ackTimeoutMs;
+}
+
+static uint16_t calcSafeAckWaitMs(uint8_t sf, uint32_t bwHz, uint8_t crDenom, uint16_t preLen) {
+  float tSym = (1000.0f * (float)(1UL << sf)) / (float)bwHz;
+  int de = (tSym > 16.0f) ? 1 : 0;
+  int den = 4 * (int)(sf - 2 * de);
+  if (den < 4) den = 4;
+  // Tinh du ToA cho goi Stm32CfgPkt (16 byte, CRC ON, explicit header) + 650 ms du phong
+  int num = 8 * (int)sizeof(Stm32CfgPkt) - 4 * (int)sf + 28 + 16;
+  int blk = (num > 0) ? ((num + den - 1) / den) : 0;
+  float nSym = (float)preLen + 4.25f + 8.0f + (float)(blk * (int)crDenom);
+  uint32_t ms = (uint32_t)(nSym * tSym + 650.0f);
+  if (ms < 500UL)  ms = 500UL;
+  if (ms > 5500UL) ms = 5500UL;
+  return (uint16_t)ms;
+}
+
+static void applyActiveConfig(const char* label) {
+  if (loraReady) {
+    lora.setProfile(activeCfg.sf, activeCfg.bwHz, activeCfg.crDenom, LORA_SYNC_WORD,
+                    activeCfg.txPowerDbm, activeCfg.preambleLen, activeCfg.ocpMa);
+  }
+  Serial.print("# [F412 TX] "); Serial.print(label);
+  Serial.print(" SF"); Serial.print(activeCfg.sf);
+  Serial.print("/BW"); Serial.print(activeCfg.bwHz / 1000);
+  Serial.print("k/CR4_"); Serial.print(activeCfg.crDenom);
+  Serial.print("/+"); Serial.print((int)activeCfg.txPowerDbm);
+  Serial.print("dBm/OCP"); Serial.print(activeCfg.ocpMa);
+  Serial.print("mA/Pre"); Serial.print(activeCfg.preambleLen);
+  Serial.print("/T="); Serial.print(activeCfg.periodMs);
+  Serial.print("ms/Pkt=");
+  Serial.println(activeCfg.pktType == 2 ? "220B" : (activeCfg.pktType == 3 ? "8B_STS" : "32B"));
+}
+
+static TxRfConfig resolveMissionForBattery(uint8_t missionMode, BatteryPowerMode bm) {
+  // Ma tran rang buoc: M1/M2/M3 chi duoc chay toi da trong gioi han cua Mode pin!
+  TxRfConfig cfg;
+  if (bm == BAT_MODE_ALERT) {
+    if (missionMode == MODE_ULTRA_RANGE) cfg = {12, 62500,  8, 20, 240, 12, 8500UL,  3200, 18500UL, 1};
+    else if (missionMode == MODE_FAST_TEST) cfg = {10, 125000, 8, 20, 240, 12, 4000UL,  700,  9500UL,  2};
+    else cfg = {12, 125000, 8, 20, 240, 12, 4500UL, 1800, 10500UL, 1};
+  } else if (bm == BAT_MODE_CRITICAL) {
+    if (missionMode == MODE_ULTRA_RANGE) cfg = {12, 125000, 6, 14, 140, 12, 30000UL, 1800, 61500UL, 1};
+    else if (missionMode == MODE_FAST_TEST) cfg = {8,  250000, 5, 10, 100, 8,  25000UL, 450,  51500UL, 2};
+    else cfg = {10, 125000, 5, 10, 100, 10, 25000UL, 700,  51500UL, 1};
+  } else if (bm == BAT_MODE_POWER_SAVE) {
+    if (missionMode == MODE_ULTRA_RANGE) cfg = {11, 125000, 7, 17, 180, 12, 24000UL, 1200, 49500UL, 1};
+    else if (missionMode == MODE_FAST_TEST) cfg = {8,  250000, 5, 14, 140, 8,  18000UL, 450,  37500UL, 2};
+    else cfg = {10, 125000, 6, 14, 140, 10, 18000UL, 700,  37500UL, 1};
+  } else { // BAT_MODE_NORMAL
+    if (missionMode == MODE_ULTRA_RANGE) cfg = {12, 125000, 8, 20, 240, 12, 10000UL, 1800, 21500UL, 1};
+    else if (missionMode == MODE_FAST_TEST) cfg = {9,  125000, 6, 17, 180, 10, 6000UL,  600,  13500UL, 2};
+    else cfg = {11, 125000, 7, 17, 180, 12, 8000UL,  1200, 17500UL, 1};
+  }
+  cfg.ackWaitMs = calcSafeAckWaitMs(cfg.sf, cfg.bwHz, cfg.crDenom, cfg.preambleLen);
+  return cfg;
+}
+
+static void updateBatteryModeManager() {
+  if (!autoBatMgr || hasPendingCfg) return;
+  float remMwh = (float)LEGION5_BAT_MWH - consumedMwh;
+  if (remMwh < 0.0f) remMwh = 0.0f;
+  lastBatPct = (uint8_t)((remMwh * 100.0f) / (float)LEGION5_BAT_MWH + 0.5f);
+
+  // Chuyen trang thai co tre (hysteresis: 30%/35%, 15%/20%) de khong nhay mode lien tuc
+  BatteryPowerMode nextBm = curBatMode;
+  if (ecgAlertNow) {
+    nextBm = BAT_MODE_ALERT;
+  } else if (lastBatPct < 15) {
+    nextBm = BAT_MODE_CRITICAL;
+  } else if (curBatMode == BAT_MODE_CRITICAL && lastBatPct < 20) {
+    nextBm = BAT_MODE_CRITICAL;
+  } else if (lastBatPct < 30) {
+    nextBm = BAT_MODE_POWER_SAVE;
+  } else if (curBatMode == BAT_MODE_POWER_SAVE && lastBatPct < 35) {
+    nextBm = BAT_MODE_POWER_SAVE;
+  } else {
+    nextBm = BAT_MODE_NORMAL;
+  }
+
+  if (nextBm == curBatMode) return;
+  curBatMode = nextBm;
+  // Power Gating cam bien ECG AD8232 qua chan SDN (PC2): tat khi POWER_SAVE / CRITICAL (tru khi co Alert)
+  bool needEcg = (nextBm == BAT_MODE_ALERT || nextBm == BAT_MODE_NORMAL || ecgAlertNow);
+  setEcgSensorPower(needEcg);
+  TxRfConfig next = resolveMissionForBattery(curMode, curBatMode);
+  const char* label = (nextBm == BAT_MODE_ALERT)      ? "BAT ALERT (uu tien y te)"
+                    : (nextBm == BAT_MODE_CRITICAL)   ? "BAT CRITICAL (<15%, ECG OFF)"
+                    : (nextBm == BAT_MODE_POWER_SAVE) ? "BAT POWER_SAVE (15-30%, ECG GATED)"
+                                                      : "BAT NORMAL (>30%)";
+  queueNewConfig(next, label);
+}
+
+static void updatePowerEstimate(uint32_t txMs, uint32_t rxMs, bool ledOn) {
+  uint32_t now = millis();
+  uint32_t periodMs = (lastPowerCalcMs == 0) ? getModePeriodMs(curMode)
+                                             : (now - lastPowerCalcMs + lastSleptStopMs);
+  lastPowerCalcMs = now;
+  if (periodMs < 100UL) periodMs = 100UL;
+
+  uint32_t activeRfMs = txMs + rxMs;
+  uint32_t sleepMs    = (periodMs > activeRfMs) ? (periodMs - activeRfMs) : 0UL;
+  uint32_t stopMs     = (lastSleptStopMs < sleepMs) ? lastSleptStopMs : sleepMs;
+  uint32_t wfiMs      = sleepMs - stopMs;
+  lastSleptStopMs     = 0;
+
+  float iLoraAvg = 0.0f;
+  if (loraReady) {
+    float iTxMa = getTxCurrentMa(activeCfg.txPowerDbm);
+    iLoraAvg = ((float)txMs * iTxMa +
+                (float)rxMs * I_LORA_RX_MA +
+                (float)sleepMs * I_LORA_SLEEP_MA) / (float)periodMs;
+  }
+  float iMcuAvg = ((float)activeRfMs * I_MCU_100MHZ_MA +
+                   (float)wfiMs * I_MCU_WFI_MA +
+                   (float)stopMs * I_MCU_STOP_MA) / (float)periodMs;
+  float iEcgAvg = ecgPowerOn ? I_ECG_ACTIVE_MA : 0.001f;
+  float iTotalMa = iMcuAvg + iEcgAvg + I_UART_LDO_MA + (ledOn ? I_LED_MA : 0.0f) + iLoraAvg;
+
+  float prevMa = (float)lastAvgCurrMaX100 / 100.0f;
+  float filtMa = (prevMa > 1.0f) ? (0.65f * prevMa + 0.35f * iTotalMa) : iTotalMa;
+  uint32_t maX100 = (uint32_t)(filtMa * 100.0f + 0.5f);
+  if (maX100 > 65534UL) maX100 = 65534UL;
+  lastAvgCurrMaX100 = (uint16_t)maX100;
+
+  float pBoardMw = filtMa * ((float)LEGION5_SUPPLY_MV / 1000.0f);
+  lastPowerBatMw = pBoardMw * (100.0f / (float)LEGION5_EFF_PCT);
+  consumedMwh   += lastPowerBatMw * ((float)periodMs / 3600000.0f);
+
+  float remMwh = (float)LEGION5_BAT_MWH - consumedMwh;
+  if (remMwh < 0.0f) remMwh = 0.0f;
+  float remH = (lastPowerBatMw > 0.01f) ? (remMwh / lastPowerBatMw) : 0.0f;
+  if (remH > 65534.0f) remH = 65534.0f;
+  lastRemHours = (uint16_t)(remH + 0.5f);
+}
+
+static void applyProfile(uint8_t mode) {
+  TxRfConfig next;
+  if (mode == MODE_ULTRA_RANGE) {
+    next = {12, 62500, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 8500UL, 4400, 18000UL, 1};
+    if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 3 ULTRA_62K:"); }
+    else queueNewConfig(next, "Mode 3 ULTRA_62K");
+  } else if (mode == MODE_LONG_RANGE) {
+    next = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, 1};
+    if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 1 MAX_RANGE:"); }
+    else queueNewConfig(next, "Mode 1 MAX_RANGE");
+  } else {
+    next = {10, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4000UL, 1150, 9000UL, 2};
+    if (!loraReady || seq == 1) { activeCfg = next; applyActiveConfig("Mode 2 MAX_ECG:"); }
+    else queueNewConfig(next, "Mode 2 MAX_ECG");
+  }
+}
+
+static void handleCustomCfgLine(const char* line) {
+  int sf = 12, cr = 8, pwr = 20, ocp = 240, pre = 12, pkt = 1;
+  long bw = 125000, per = 4500;
+  if (sscanf(line, "CFG:%d,%ld,%d,%d,%d,%d,%ld,%d", &sf, &bw, &cr, &pwr, &ocp, &pre, &per, &pkt) == 8) {
+    if (sf < 7) sf = 7;
+    if (sf > 12) sf = 12;
+    if (bw <= 62500) bw = 62500;
+    else if (bw <= 125000) bw = 125000;
+    else if (bw <= 250000) bw = 250000;
+    else bw = 500000;
+    if (cr < 5) cr = 5;
+    if (cr > 8) cr = 8;
+    if (pwr < 2) pwr = 2;
+    if (pwr > 20) pwr = 20;
+    if (ocp < 45) ocp = 45;
+    if (ocp > 240) ocp = 240;
+    if (pre < 6) pre = 6;
+    if (pre > 20) pre = 20;
+    if (per < 400) per = 400;
+    if (per > 30000) per = 30000;
+    pkt = (pkt == 2) ? 2 : (pkt == 3 ? 3 : 1);
+
+    TxRfConfig next;
+    next.sf           = (uint8_t)sf;
+    next.bwHz         = (uint32_t)bw;
+    next.crDenom      = (uint8_t)cr;
+    next.txPowerDbm   = (int8_t)pwr;
+    next.ocpMa        = (uint8_t)ocp;
+    next.preambleLen  = (uint16_t)pre;
+    next.periodMs     = (uint32_t)per;
+    next.ackWaitMs    = calcSafeAckWaitMs((uint8_t)sf, (uint32_t)bw, (uint8_t)cr, (uint16_t)pre);
+    next.ackTimeoutMs = (uint32_t)per * 2UL + 1500UL;
+    next.pktType      = (uint8_t)pkt;
+    queueNewConfig(next, "CUSTOM CFG");
+  }
+}
+
+static void sendPendingCfgOta() {
+  if (!hasPendingCfg || !loraReady) return;
+  Stm32CfgPkt cfgPkt;
+  buildCfgPkt(pendingCfg, cfgPkt);
+
+  Serial.print("# [F412 TX] OTA CFG1 -> RX (con ");
+  Serial.print(pendingRetries);
+  Serial.println(" lan thu)");
+
+  IWatchdog.reload();
+  lora.sendPacket((const uint8_t*)&cfgPkt, sizeof(cfgPkt), 6000, serviceStatusLed);
+  IWatchdog.reload();
+
+  uint8_t ackBuf[32];
+  uint8_t ackLen = 0;
+  uint16_t waitMs = calcSafeAckWaitMs(activeCfg.sf, activeCfg.bwHz, activeCfg.crDenom, activeCfg.preambleLen);
+  bool acked = false;
+  if (lora.waitAck(ackBuf, sizeof(ackBuf), ackLen, waitMs, serviceStatusLed) && ackLen == sizeof(Stm32CfgAckPkt)) {
+    Stm32CfgAckPkt ack;
+    memcpy(&ack, ackBuf, sizeof(ack));
+    if (ack.magic == LORA_CFG_ACK_MAGIC && ack.cfg_crc16 == cfgPkt.crc16 &&
+        ack.crc16 == stm32Crc16((const uint8_t*)&ack, sizeof(ack) - 2)) {
+      acked = true;
+    }
+  }
+  IWatchdog.reload();
+
+  if (acked || --pendingRetries == 0) {
+    hasPendingCfg = false;
+    activeCfg = pendingCfg;
+    curMode = (activeCfg.pktType == 2) ? MODE_FAST_TEST : MODE_LONG_RANGE;
+    delay(40);
+    applyActiveConfig(acked ? "OTA SYNC OK (RX da xac nhan):" : "OTA het luot thu -> TX tu doi:");
+  }
+}
+
+static void sendPacket() {
+  uint32_t t0 = millis();
+  uint32_t toa = 0;
+
+  if (!loraReady) {
+    updatePowerEstimate(0, 0, false);
+    uint32_t curSeq = seq++;
+    Serial.print("# [F412 TX] NO_LORA seq="); Serial.print(curSeq);
+    Serial.print(" | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+    Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
+    Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
+    Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+    Serial.print("@LORA {\"ok\":false,\"err\":\"NO_LORA\",\"seq\":"); Serial.print(curSeq);
+    Serial.print(",\"mode\":"); Serial.print(curMode);
+    Serial.print(",\"len\":0,\"rssi\":0,\"snr\":0,\"i_ma\":"); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+    Serial.print(",\"p_mw\":"); Serial.print(lastPowerBatMw, 1);
+    Serial.print(",\"rem_h\":"); Serial.print(lastRemHours);
+    Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
+    Serial.println(",\"total\":0,\"valid\":0,\"lost\":0,\"rf_err\":0}");
+    return;
+  }
+
+  if (activeCfg.pktType == 3) {
+    // Duty-Cycle AD8232: bat nhanh truoc khi phat goi 8B -> tat ngay sau khi do (< 1 uA)
+    bool prevEcgOn = ecgPowerOn;
+    if (!prevEcgOn) {
+      setEcgSensorPower(true);
+      delay(30); // On dinh ngan cam bien AD8232
+    }
+    // Tuy chon doc chan LO-/LO+ that (bat bang phim 'l' khi da gan dien cuc AD8232)
+    if (autoLeadOff) {
+      bool loOff = (digitalRead(PIN_ECG_LO_M) == HIGH) || (digitalRead(PIN_ECG_LO_P) == HIGH);
+      curStatus = loOff ? STATUS_LEAD_OFF : STATUS_ALIVE;
+    }
+    sampleVbatMvIfConnected();
+    // Goi sieu gon 8 B (ALIVE / LEAD_OFF / NO_PULSE + bat_pct + CRC16) -> giam 50% ToA o SF12!
+    Stm32StatusPkt sp = {};
+    sp.magic   = LORA_STATUS_MAGIC;
+    sp.seq     = (uint16_t)(seq++ & 0xFFFF);
+    sp.status  = curStatus;
+    sp.bat_pct = lastBatPct;
+    sp.crc16   = stm32Crc16((const uint8_t*)&sp, sizeof(sp) - 2);
+    // Tat ngay cam bien sau khi lay mau (chi giu bat neu khong o che do tiet kiem / 8B duty-cycle)
+    if (shouldUseStopMode() || !prevEcgOn) {
+      setEcgSensorPower(false);
+    }
+
+    IWatchdog.reload();
+    lora.sendPacket((const uint8_t*)&sp, sizeof(sp), 6000, serviceStatusLed);
+    IWatchdog.reload();
+
+    toa = millis() - t0;
+    const char* sName = (sp.status == STATUS_ALIVE) ? "ALIVE" : (sp.status == STATUS_LEAD_OFF ? "LEAD_OFF" : "NO_PULSE");
+    Serial.print("# [F412 TX] seq="); Serial.print(sp.seq);
+    Serial.print(" | STS 8B="); Serial.print(sName);
+    Serial.print(" | Bat="); Serial.print(sp.bat_pct);
+    Serial.print("% | ToA="); Serial.print(toa); Serial.println(" ms");
+  } else if (activeCfg.pktType == 1) {
+    Stm32LongRangePkt pkt = {};
+    uint8_t ecgCase = realLeadOff ? 3 : (realHrX10 > 1000 ? 1 : (realHrX10 > 0 && realHrX10 < 550 ? 2 : 0));
+    pkt.hdr.magic        = LORA_STM32_MAGIC;
+    pkt.hdr.version      = LORA_STM32_VERSION;
+    pkt.hdr.mode         = curMode;
+    pkt.hdr.node_id      = LORA_NODE_ID;
+    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (realLeadOff ? 0x00 : 0x01));
+    pkt.hdr.seq          = seq++;
+    pkt.hdr.tx_uptime_ms = t0;
+    pkt.hr_bpm_x10       = realHrX10;
+    pkt.rr_ms            = realRrMs;
+    pkt.rmssd_x10        = realRmssdX10;
+    pkt.sdnn_x10         = realSdnnX10;
+    sampleVbatMvIfConnected();
+    pkt.vbat_mv          = lastVbatMv;
+    pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;
+    pkt.rem_hours        = lastRemHours;
+    pkt.crc16            = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
+
+    IWatchdog.reload();
+    lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
+    IWatchdog.reload();
+
+    toa = millis() - t0;
+    Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
+    Serial.print(curMode == MODE_ULTRA_RANGE ? " | M3 32B | ToA=" : " | M1 32B | ToA="); Serial.print(toa);
+    Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+    Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
+    Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
+    Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+  } else {
+    Stm32FastTestPkt pkt = {};
+    // Tin hieu ECG THAT doc tu AD8232 (PC2 = ADC1_IN12, PC0 = LO-, PC14 = LO+)
+    uint8_t ecgCase = realLeadOff ? 3 : (realHrX10 > 1000 ? 1 : (realHrX10 > 0 && realHrX10 < 550 ? 2 : 0));
+    pkt.hdr.magic        = LORA_STM32_MAGIC;
+    pkt.hdr.version      = LORA_STM32_VERSION;
+    pkt.hdr.mode         = MODE_FAST_TEST;
+    pkt.hdr.node_id      = LORA_NODE_ID;
+    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (realLeadOff ? 0x00 : 0x01));
+    pkt.hdr.seq          = seq++;
+    pkt.hdr.tx_uptime_ms = t0;
+    pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;
+    pkt.rem_hours        = lastRemHours;
+    pkt.n_samples        = LORA_FAST_SAMPLES;
+    pkt.hr_bpm_x10       = realHrX10;
+    pkt.rr_ms            = realRrMs;
+
+    // Copy 96 mau moi nhat tu ring buffer theo dung thu tu thoi gian (cu -> moi)
+    uint16_t head = ecgRingHead;
+    for (uint16_t i = 0; i < LORA_FAST_SAMPLES; i++) {
+      pkt.samples[i] = ecgRing[(head + i) % LORA_FAST_SAMPLES];
+    }
+    pkt.crc16 = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
+
+    IWatchdog.reload();
+    lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
+    IWatchdog.reload();
+
+    toa = millis() - t0;
+    Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
+    Serial.print(" | M2 220B | case="); Serial.print(ecgCase);
+    Serial.print(" | ToA="); Serial.print(toa);
+    Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+    Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
+    Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
+    Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+  }
+
+  // Cho ACK (hoac ban tin CFG1 tu RX neu ben RX vua doi thong so!)
+  uint8_t ackBuf[32];
+  uint8_t ackLen = 0;
+  uint16_t ackWaitMs = activeCfg.ackWaitMs;
+  uint32_t tAck0 = millis();
+  bool gotAck = false;
+  if (lora.waitAck(ackBuf, sizeof(ackBuf), ackLen, ackWaitMs, serviceStatusLed)) {
+    if (ackLen == sizeof(Stm32AckPkt)) {
+      const Stm32AckPkt* ack = (const Stm32AckPkt*)ackBuf;
+      if (ack->magic == LORA_ACK_MAGIC) {
+        lastAckMs = millis();
+        missedAckStreak = 0;
+        gotAck = true;
+        Serial.print("# [F412 TX] ACK OK seq="); Serial.println(ack->seq);
+      }
+    } else if (ackLen == sizeof(Stm32CfgPkt)) {
+      TxRfConfig rxNewCfg;
+      uint16_t cfgCrc = 0;
+      if (parseCfgPkt(ackBuf, ackLen, rxNewCfg, cfgCrc)) {
+        rxNewCfg.ackWaitMs = calcSafeAckWaitMs(rxNewCfg.sf, rxNewCfg.bwHz, rxNewCfg.crDenom, rxNewCfg.preambleLen);
+        Stm32CfgAckPkt cack;
+        cack.magic     = LORA_CFG_ACK_MAGIC;
+        cack.cfg_crc16 = cfgCrc;
+        cack.crc16     = stm32Crc16((const uint8_t*)&cack, sizeof(cack) - 2);
+        delay(8);
+        IWatchdog.reload();
+        lora.sendPacket((const uint8_t*)&cack, sizeof(cack), 5000, serviceStatusLed);
+        IWatchdog.reload();
+        activeCfg = rxNewCfg;
+        curMode = (activeCfg.pktType == 2) ? MODE_FAST_TEST : MODE_LONG_RANGE;
+        hasPendingCfg = false;
+        missedAckStreak = 0;
+        lastAckMs = millis();
+        gotAck = true;
+        applyActiveConfig("OTA CAP NHAT TU RX:");
+      }
+    }
+  }
+  IWatchdog.reload();
+  if (!gotAck && loraReady && !hasPendingCfg) {
+    if (missedAckStreak < 255) missedAckStreak++;
+    bool isMaxRange = (activeCfg.sf == 12 && activeCfg.bwHz == 125000 && activeCfg.crDenom == 8 && activeCfg.txPowerDbm >= 17);
+    if (!isMaxRange && missedAckStreak >= MAX_MISSED_ACK_FALLBACK) {
+      missedAckStreak = 0;
+      // Fallback theo pin: neu dang POWER_SAVE/CRITICAL -> lui ve SF12/+17dBm chu ky 25s (khong dot pin!)
+      if (autoBatMgr && (curBatMode == BAT_MODE_POWER_SAVE || curBatMode == BAT_MODE_CRITICAL)) {
+        activeCfg = {12, 125000, 8, 17, 180, LORA_PREAMBLE_LEN, 25000UL, 2600, 51500UL, 1};
+        curMode = MODE_LONG_RANGE;
+        applyActiveConfig("AUTO-FALLBACK (LOW-BAT SAFE 25s):");
+      } else {
+        activeCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, 1};
+        curMode = MODE_LONG_RANGE;
+        applyActiveConfig("AUTO-FALLBACK -> Mode 1 MAX_RANGE:");
+      }
+    }
+  }
+  uint32_t rxElapsedMs = millis() - tAck0;
+  // Adaptive LoRa Engine (Observe -> Evaluate -> Decide -> Adapt qua OTA CFG1)
+  adrEngine.observe(gotAck, lora.lastRssiDbm, lora.lastSnrDb, activeCfg.sf, activeCfg.bwHz,
+                    toa, getTxCurrentMa(activeCfg.txPowerDbm), rxElapsedMs, I_LORA_RX_MA);
+  if (adrEnabled && loraReady && !hasPendingCfg) {
+    AdaptiveState nextAdr = adrEngine.state;
+    AdrProfile ap = {};
+    if (adrEngine.decide((uint8_t)curBatMode, ecgAlertNow, nextAdr, ap)) {
+      TxRfConfig nextCfg = {
+        ap.sf, ap.bwHz, ap.crDenom, ap.txPowerDbm, ap.ocpMa, ap.preambleLen,
+        ap.periodMs, calcSafeAckWaitMs(ap.sf, ap.bwHz, ap.crDenom, ap.preambleLen),
+        ap.periodMs * 2UL + 1500UL, activeCfg.pktType
+      };
+      queueNewConfig(nextCfg, adrStateName(nextAdr));
+    }
+    Serial.print("# [ADR] "); Serial.print(adrStateName(adrEngine.state));
+    if (adrEngine.rolledBack) Serial.print(" [ROLLBACK]");
+    Serial.print(" | EWMA="); Serial.print(adrEngine.ewmaRssi, 1);
+    Serial.print("dBm/"); Serial.print(adrEngine.ewmaSnr, 1);
+    Serial.print("dB | PDR10="); Serial.print(adrEngine.pdrPct(), 1);
+    Serial.print("% | E_ok="); Serial.print(adrEngine.energyPerSuccessMAs(), 1);
+    Serial.println("mAs/pkt");
+  }
+  // Dua SX1278 ve Sleep (~0.2 uA) giua 2 chu ky phat thay vi de Standby (1.6 mA)
+  if (loraReady) lora.sleep();
+  updatePowerEstimate(toa, rxElapsedMs, gotAck || (lastAckMs > 0 && (millis() - lastAckMs < getAckTimeoutMs(curMode))));
+  updateBatteryModeManager();
+}
+
+void setup() {
+  pinMode(PIN_STATUS_LED, OUTPUT);
+  digitalWrite(PIN_STATUS_LED, LED_OFF); // Chua nhan Ra-02 -> tat han
+#if (PIN_ECG_SDN >= 0)
+  pinMode(PIN_ECG_SDN, OUTPUT);
+#endif
+  pinMode(PIN_ECG_LO_M, INPUT);
+  pinMode(PIN_ECG_LO_P, INPUT);
+  setEcgSensorPower(true); // Bat AD8232 mac dinh (tu tat < 1 uA khi vao POWER_SAVE/CRITICAL/duty-cycle 8B)
+
+  // Toi uu LowPower V2: tat clock ngoai vi du + Sleep LPENR + dua GPIO trong ve ANALOG
+  configureClockAndGpioGating();
+  ecgDmaReady = initEcgTimerAdcDma500Hz();
+
+  Serial.begin(115200);
+  delay(300);
+  Serial.println("\n# ===== STM32F412RET6 LoRa LowPower V2 + OTA (Ra-02 433 MHz) =====");
+  Serial.println(ecgDmaReady
+                     ? "# [F412 V2] ECG TIM2(500Hz)->ADC1(PC2)->DMA2 + ecg_dsp (Pan-Tompkins): ON"
+                     : "# [F412 V2] CANH BAO: Khoi tao ECG TIM2+DMA that bai!");
+  Serial.println("# [F412 V2] Clock Gating (LPENR) + Unused GPIO Analog: ON");
+
+  // Khoi tao RTC Wakeup (LSI) cho STOP Mode (giu RAM, chia lat <= 4s tuong thich IWDG 10s)
+  rtcReady = initRtcWakeup();
+  Serial.println(rtcReady ? "# [F412 TX] RTC Wakeup STOP Mode: SAN SANG" : "# [F412 TX] RTC Wakeup: KHONG KHA DUNG (dung __WFI)");
+
+  // Bat Independent Watchdog (10 giay - du cho SF12/62.5kHz ToA ~4.6s + ACK)
+  IWatchdog.begin(10000000);
+
+  loraReady = false;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (lora.begin(LORA_FREQ_HZ)) {
+      loraReady = true;
+      break;
+    }
+    digitalWrite(PIN_STATUS_LED, LED_OFF);
+    IWatchdog.reload();
+    delay(200);
+  }
+  digitalWrite(PIN_STATUS_LED, LED_OFF);
+  if (loraReady) {
+    applyProfile(curMode);
+  } else {
+    Serial.println("# [F412 TX] Khong phat hien LoRa SX1278 -> Chay che do NO_LORA (van tinh dong & thoi luong pin!)");
+  }
+  Serial.println("# Phim Serial: [1]MAX_RANGE | [2]MAX_ECG | [3]ULTRA_62K | [a]Auto Pin | [d]Auto ADR | [e]ECG Alert | [s]Status 8B | [l]Auto LO+/- | [p]STOP Mode");
+}
+
+void loop() {
+  IWatchdog.reload();
+
+  while (Serial.available()) {
+    char c = (char)Serial.read();
+    if (cmdLen == 0 && (c == '1' || c == '2' || c == '3')) {
+      autoBatMgr = false;
+      if (c == '1')      curMode = MODE_LONG_RANGE;
+      else if (c == '2') curMode = MODE_FAST_TEST;
+      else               curMode = MODE_ULTRA_RANGE;
+      applyProfile(curMode);
+    } else if (cmdLen == 0 && c == 'a') {
+      autoBatMgr = !autoBatMgr;
+      Serial.print("# [F412 TX] Auto Battery Manager: ");
+      Serial.println(autoBatMgr ? "ON (4 mode: NORMAL/ALERT/POWER_SAVE/CRITICAL)" : "OFF (thu cong)");
+      if (autoBatMgr) updateBatteryModeManager();
+    } else if (cmdLen == 0 && c == 'e') {
+      ecgAlertNow = !ecgAlertNow;
+      Serial.print("# [F412 TX] ECG Alert flag: ");
+      Serial.println(ecgAlertNow ? "ON" : "OFF");
+      if (autoBatMgr) updateBatteryModeManager();
+    } else if (cmdLen == 0 && c == 's') {
+      curStatus = (uint8_t)((curStatus + 1) % 3);
+      Serial.print("# [F412 TX] Status 8B -> ");
+      Serial.println(curStatus == 0 ? "ALIVE" : (curStatus == 1 ? "LEAD_OFF" : "NO_PULSE"));
+    } else if (cmdLen == 0 && c == 'p') {
+      stopModeManual = !stopModeManual;
+      Serial.print("# [F412 TX] STOP Mode (giu RAM, RTC Wakeup): ");
+      Serial.println(stopModeManual ? "ON (~45 uA MCU)" : "OFF (Idle __WFI)");
+    } else if (cmdLen == 0 && c == 'd') {
+      adrEnabled = !adrEnabled;
+      if (adrEnabled) adrEngine.reset();
+      Serial.print("# [F412 TX] Adaptive ADR Engine (S0..S4, EWMA, E_success): ");
+      Serial.println(adrEnabled ? "ON" : "OFF (thu cong)");
+    } else if (cmdLen == 0 && c == 'l') {
+      autoLeadOff = !autoLeadOff;
+      Serial.print("# [F412 TX] Auto Lead-Off (doc chan PC0/PC14 that): ");
+      Serial.println(autoLeadOff ? "ON" : "OFF (dung phim 's' gia lap)");
+    } else if (c == '\n' || c == '\r') {
+      if (cmdLen > 0) {
+        cmdBuf[cmdLen] = '\0';
+        handleCustomCfgLine(cmdBuf);
+        cmdLen = 0;
+      }
+    } else if (cmdLen < sizeof(cmdBuf) - 1) {
+      cmdBuf[cmdLen++] = c;
+    }
+  }
+
+  static uint32_t lastTx = 0;
+  uint32_t period = getModePeriodMs(curMode);
+  if (hasPendingCfg) {
+    if (millis() - lastTx >= 1200) {
+      lastTx = millis();
+      sendPendingCfgOta();
+    }
+  } else if (millis() - lastTx >= period) {
+    lastTx = millis();
+    sendPacket();
+  }
+
+  serviceStatusLed();
+
+  // Always Available, Not Always Active:
+  // - Khi bat Auto Pin (tru ALERT) hoac phim 'p': dung STOP Mode (~45 uA, giu RAM, RTC Wakeup)
+  // - Khi test Lab thu cong: dung Idle __WFI() de nhan lenh Serial tuc thi
+  if (!Serial.available() && !hasPendingCfg) {
+    uint32_t elapsed = millis() - lastTx;
+    if (shouldUseStopMode() && period > elapsed + 1000UL) {
+      uint32_t remain = period - elapsed - 200UL; // Chua 200ms de quay lai loop dung nhip
+      while (remain >= 200UL && !Serial.available() && !hasPendingCfg) {
+        uint32_t sl = (remain > 4000UL) ? 4000UL : remain;
+        uint32_t slept = enterStopSliceMs(sl);
+        if (slept == 0UL) {
+          __WFI();
+          break;
+        }
+        lastSleptStopMs += slept;
+        // Bu lastTx vi SysTick dung khi o STOP Mode
+        lastTx -= slept;
+        if (remain > slept) remain -= slept;
+        else remain = 0UL;
+      }
+    } else {
+      __WFI();
+    }
+  }
+}
