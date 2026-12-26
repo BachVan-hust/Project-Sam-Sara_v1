@@ -308,7 +308,38 @@ static void applyProfile(uint8_t mode) {
   }
 }
 
+static void rearmRxLoraRadio(bool fallbackMaxRange, const char* reason) {
+  rxHasPendingCfg = false;
+  IWatchdog.reload();
+  LoRa.end();
+  delay(15);
+  IWatchdog.reload();
+  if (LoRa.begin(LORA_FREQ_HZ)) {
+    loraReady = true;
+    if (fallbackMaxRange) {
+      applyCustomRf(12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, rxActiveCfg.pktType, reason);
+      emitRxOtaJson("TX_AUTO", rxActiveCfg);
+    } else {
+      applyCustomRf(rxActiveCfg.sf, rxActiveCfg.bwHz, rxActiveCfg.crDenom, rxActiveCfg.txPowerDbm,
+                    rxActiveCfg.ocpMa, rxActiveCfg.preambleLen, rxActiveCfg.periodMs, rxActiveCfg.pktType, reason);
+    }
+    LoRa.receive();
+  } else {
+    loraReady = false;
+    Serial.println("# [F103 RX] RE-ARM SX1278 THAT BAI (kiem tra day SPI/3.3V)");
+  }
+  IWatchdog.reload();
+}
+
 static void handleCustomCfgLine(const char* line) {
+  if (strcmp(line, "RETRY") == 0) {
+    rearmRxLoraRadio(false, "MANUAL RETRY (RE-ARM SX1278):");
+    return;
+  }
+  if (strcmp(line, "RETRY:MAX") == 0) {
+    rearmRxLoraRadio(true, "MANUAL RETRY -> MAX_RANGE:");
+    return;
+  }
   int ctrlVal = 0;
   if (sscanf(line, "CTRL:%d", &ctrlVal) == 1) {
     RxRfConfig next = rxActiveCfg;
@@ -723,14 +754,21 @@ void loop() {
     if (pktSize) {
       handlePacket(pktSize);
     }
-    // Auto-Fallback: neu mat song qua lau (3x timeout) va khong o Mode 1 -> tu quay ve MAX_RANGE de bat lai TX
+    // Auto-Regain 2 tang (khong can an Reset vat ly, khong mat cong COM7!):
+    //   1) Neu mat song > 22s & chua o SF12/125k/4_8 -> tu ve SF12 + re-arm SX1278 de khop TX Auto-Fallback
+    //   2) Neu mat song > 25s (ke ca khi DA o SF12) -> tu reset mem SX1278 (LNA/AGC/FIFO) moi 25s de bat lai song!
+    static uint32_t lastRearmMs = 0;
     bool isMaxRange = (rxActiveCfg.sf == 12 && rxActiveCfg.bwHz == 125000 && rxActiveCfg.crDenom == 8 && rxActiveCfg.txPowerDbm == 20);
-    uint32_t fbWaitMs = rxTimeoutMs * 3UL;
-    if (fbWaitMs < 20000UL) fbWaitMs = 20000UL;
-    if (!isMaxRange && !rxHasPendingCfg && lastRxOkMs > 0 && (millis() - lastRxOkMs > fbWaitMs)) {
+    uint32_t silentMs = (lastRxOkMs > 0) ? (millis() - lastRxOkMs) : 0UL;
+    uint32_t fbWaitMs = rxTimeoutMs * 2UL;
+    if (fbWaitMs < 22000UL) fbWaitMs = 22000UL;
+    if (!isMaxRange && !rxHasPendingCfg && lastRxOkMs > 0 && silentMs > fbWaitMs) {
       lastRxOkMs = millis();
-      applyCustomRf(12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 1,
-                    "AUTO-FALLBACK -> Mode 1 MAX_RANGE:");
+      lastRearmMs = millis();
+      rearmRxLoraRadio(true, "AUTO-REGAIN -> SF12 MAX_RANGE:");
+    } else if (lastRxOkMs > 0 && silentMs > 25000UL && (millis() - lastRearmMs > 25000UL)) {
+      lastRearmMs = millis();
+      rearmRxLoraRadio(false, "AUTO-REGAIN (RE-ARM SX1278 LNA):");
     }
   } else if (millis() - lastNoLoraMs >= 2000) {
     lastNoLoraMs = millis();

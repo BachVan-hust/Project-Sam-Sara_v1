@@ -671,6 +671,7 @@ class LoraLoggerDesktopApp:
         self._mk_btn(top, "Quet", self.refresh_ports).pack(side="left", padx=2)
         self._mk_btn(top, "Ket noi", self._on_connect, kind="info").pack(side="left", padx=2)
         self._mk_btn(top, "Ngat", self._on_disconnect, kind="down").pack(side="left", padx=2)
+        self._mk_btn(top, "↻ Retry", self._on_retry_link, kind="both").pack(side="left", padx=2)
 
         b_m1 = tk.Button(top, text="M1 MAX", command=lambda: self._select_preset(1),
                          relief="flat", cursor="hand2", padx=10, pady=5, font=(FONT_SEMI, 9))
@@ -2496,6 +2497,25 @@ class LoraLoggerDesktopApp:
 
     def _on_disconnect(self) -> None:
         self.worker.disconnect()
+
+    def _on_retry_link(self) -> None:
+        # Nut Retry THUC (khong phong bat):
+        #  - Neu dang ket noi COM: gui lenh \nRETRY\n xuong RX de reset mem SX1278 (LNA/AGC/FIFO) ngay lap tuc
+        #  - Neu mat cong COM: tu dong quet lai COM va ket noi lai trong 1 cu bam!
+        if self.worker.connected and self.worker.ser is not None:
+            ok, err = self.worker.send_cmd("\nRETRY\n")
+            if ok:
+                ts = time.strftime("%H:%M:%S")
+                self.foot_lbl.configure(text=f"↻ [{ts}] Da gui RETRY -> RX dang reset mem SX1278 & bat lai song...")
+                self._append_log("INFO", f"[{ts}] ↻ RETRY: Gui lenh RE-ARM SX1278 xuong RX (giu nguyen cau hinh)")
+                return
+            self._append_log("ERR", f"[{time.strftime('%H:%M:%S')}] COM bi ngat ({err}) -> tu dong quet & ket noi lai...")
+            self.worker.disconnect()
+        self.refresh_ports()
+        if self.port_devices:
+            self._on_connect()
+        else:
+            self._append_log("ERR", f"[{time.strftime('%H:%M:%S')}] ↻ RETRY: Khong tim thay cong COM nao — kiem tra cap USB RX!")
 
     def _send_cmd(self, cmd: str) -> None:
         ok, err = self.worker.send_cmd(cmd)

@@ -951,14 +951,21 @@ static void sendPacket() {
       missedAckStreak = 0;
       // Fallback theo pin: neu dang POWER_SAVE/CRITICAL -> lui ve SF12/+17dBm chu ky 25s (khong dot pin!)
       if (autoBatMgr && (curBatMode == BAT_MODE_POWER_SAVE || curBatMode == BAT_MODE_CRITICAL)) {
-        activeCfg = {12, 125000, 8, 17, 180, LORA_PREAMBLE_LEN, 25000UL, 2600, 51500UL, 1};
+        activeCfg = {12, 125000, 8, 17, 180, LORA_PREAMBLE_LEN, 25000UL, 2600, 51500UL, activeCfg.pktType};
         curMode = MODE_LONG_RANGE;
         applyActiveConfig("AUTO-FALLBACK (LOW-BAT SAFE 25s):");
       } else {
-        activeCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, 1};
+        activeCfg = {12, 125000, 8, LORA_TX_POWER_DBM, LORA_OCP_MA, LORA_PREAMBLE_LEN, 4500UL, 2600, 10000UL, activeCfg.pktType};
         curMode = MODE_LONG_RANGE;
         applyActiveConfig("AUTO-FALLBACK -> Mode 1 MAX_RANGE:");
       }
+    } else if (missedAckStreak >= 8 && (missedAckStreak % 8 == 0)) {
+      // Auto-Regain TX: neu mat ACK keo dai -> reset mem SX1278 (xoa treo FIFO/IRQ) giu nguyen cau hinh!
+      IWatchdog.reload();
+      if (lora.begin(LORA_FREQ_HZ)) {
+        applyActiveConfig("AUTO-REGAIN TX (RE-ARM SX1278):");
+      }
+      IWatchdog.reload();
     }
   }
   uint32_t rxElapsedMs = millis() - tAck0;
