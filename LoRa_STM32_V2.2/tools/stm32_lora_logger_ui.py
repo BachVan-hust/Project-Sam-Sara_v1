@@ -2934,18 +2934,35 @@ class LoraLoggerDesktopApp:
             self._update_hist_ota("✗ OTA THAT BAI", "ota_fail", ota)
 
     def _update_hist_ota(self, status_txt: str, tag: str, ota: Dict[str, Any]) -> None:
-        item = self._last_hist_item
-        if item and self.hist_tree.exists(item):
-            vals = list(self.hist_tree.item(item, "values"))
-            if len(vals) >= 3:
-                vals[2] = status_txt
-                self.hist_tree.item(item, values=tuple(vals), tags=(tag,))
-                return
+        # Khi TX xac nhan (OK) hoac that bai (FAIL), cap nhat TOAN BO cac dong dang cho "⏳"
+        # (vi nguoi dung co the bam lien tiep ADR + AES-CCM + STOP va RX gop chung vao 1 goi CTRL!)
+        updated = False
+        if tag in ("ota_ok", "ota_fail"):
+            for child in self.hist_tree.get_children()[:15]:
+                vals = list(self.hist_tree.item(child, "values"))
+                cur_tags = self.hist_tree.item(child, "tags") or ()
+                if len(vals) >= 3 and ("ota_pending" in cur_tags or str(vals[2]).startswith("⏳")):
+                    vals[2] = status_txt
+                    if ota.get("sec_on") and vals[9] == "8B Status":
+                        vals[9] = "9B AES-CCM"
+                    self.hist_tree.item(child, values=tuple(vals), tags=(tag,))
+                    updated = True
+        else:
+            item = self._last_hist_item
+            if item and self.hist_tree.exists(item):
+                vals = list(self.hist_tree.item(item, "values"))
+                if len(vals) >= 3:
+                    vals[2] = status_txt
+                    self.hist_tree.item(item, values=tuple(vals), tags=(tag,))
+                    updated = True
+        if updated:
+            return
         # Neu chua co dong nao trong Lich su -> chen moi truc tiep
         bw_hz = int(ota.get("bw", 125000))
         bw_txt = f"{bw_hz / 1000:g} kHz"
         pkt = int(ota.get("pkt", 1))
-        pkt_txt = "220B ECG" if pkt == 2 else ("8B Status" if pkt == 3 else "32B Vitals")
+        sec_on = bool(ota.get("sec_on", False))
+        pkt_txt = ("9B AES-CCM" if sec_on else "8B Status") if pkt == 3 else ("33B AES-CCM" if sec_on else "32B Vitals")
         per = int(ota.get("per", 4500))
         self._last_hist_item = self.hist_tree.insert("", 0, values=(
             time.strftime("%H:%M:%S"), "OTA", status_txt,
