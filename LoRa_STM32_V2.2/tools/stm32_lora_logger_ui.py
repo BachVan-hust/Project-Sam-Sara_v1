@@ -604,6 +604,9 @@ class LoraLoggerDesktopApp:
         self._bat_lock_combos: List[ttk.Combobox] = []
         self._bat_lock_widgets: List[tk.Widget] = []
         self._rf_field_lbls: Dict[str, tk.Label] = {}
+        self._rf_field_rows: Dict[str, tk.Frame] = {}
+        self._rf_field_stars: Dict[str, tk.Label] = {}
+        self._rf_field_inputs: Dict[str, tk.Widget] = {}
         self._blink_after_id: Optional[str] = None
         self._blink_keys: List[str] = []
         self._blink_ticks = 0
@@ -797,14 +800,18 @@ class LoraLoggerDesktopApp:
         lbl_sf = self._reg_lbl(tk.Label(g1, text="SF*", font=("Segoe UI", 8, "bold"), width=4, anchor="w"), "down", "panel2")
         lbl_sf.pack(side="left")
         self._rf_field_lbls["sf"] = lbl_sf
+        self._rf_field_rows["sf"] = g1
         self.sf_cb = self._mk_combo(g1, self.rf_sf_var, ["7", "8", "9", "10", "11", "12"], 6, self._update_rf_preview)
         self.sf_cb.pack(side="left", padx=(0, 8))
+        self._rf_field_inputs["sf"] = self.sf_cb
         self._bat_lock_combos.append(self.sf_cb)
         lbl_bw = self._reg_lbl(tk.Label(g1, text="BW*", font=("Segoe UI", 8, "bold"), width=4, anchor="w"), "down", "panel2")
         lbl_bw.pack(side="left")
         self._rf_field_lbls["bw"] = lbl_bw
+        self._rf_field_rows["bw"] = g1
         self.bw_cb = self._mk_combo(g1, self.rf_bw_var, ["62.5 kHz", "125 kHz", "250 kHz", "500 kHz"], 9, self._update_rf_preview)
         self.bw_cb.pack(side="left")
+        self._rf_field_inputs["bw"] = self.bw_cb
         self._bat_lock_combos.append(self.bw_cb)
 
         g2 = self._reg_frame(tk.Frame(common_box), "panel2")
@@ -812,14 +819,18 @@ class LoraLoggerDesktopApp:
         lbl_cr = self._reg_lbl(tk.Label(g2, text="CR*", font=("Segoe UI", 8, "bold"), width=4, anchor="w"), "down", "panel2")
         lbl_cr.pack(side="left")
         self._rf_field_lbls["cr"] = lbl_cr
+        self._rf_field_rows["cr"] = g2
         self.cr_cb = self._mk_combo(g2, self.rf_cr_var, ["4/5", "4/6", "4/7", "4/8"], 6, self._update_rf_preview)
         self.cr_cb.pack(side="left", padx=(0, 8))
+        self._rf_field_inputs["cr"] = self.cr_cb
         self._bat_lock_combos.append(self.cr_cb)
         lbl_pre = self._reg_lbl(tk.Label(g2, text="Pre*", font=("Segoe UI", 8, "bold"), width=4, anchor="w"), "down", "panel2")
         lbl_pre.pack(side="left")
         self._rf_field_lbls["pre"] = lbl_pre
+        self._rf_field_rows["pre"] = g2
         self.pre_cb = self._mk_combo(g2, self.rf_pre_var, ["6", "8", "10", "12", "16", "20"], 9, self._update_rf_preview)
         self.pre_cb.pack(side="left")
+        self._rf_field_inputs["pre"] = self.pre_cb
         self._bat_lock_combos.append(self.pre_cb)
         self._reg_lbl(tk.Label(common_box, text="* Co the anh huong toi pin TX (qua dong bo CFG1)", font=(FONT_UI, 7), anchor="w"), "down", "panel2").pack(fill="x", pady=(3, 0))
 
@@ -1128,43 +1139,54 @@ class LoraLoggerDesktopApp:
     def _form_combo(self, parent: tk.Widget, label: str, var: tk.StringVar, vals: List[str], w: int = 8) -> None:
         r = self._reg_frame(tk.Frame(parent), "panel2")
         r.pack(fill="x", pady=3)
+        star_lbl = None
         if label.endswith("*"):
             main_lbl = self._reg_lbl(tk.Label(r, text=label[:-1].rstrip(), font=(FONT_UI, 8), anchor="w"), "muted", "panel2")
             main_lbl.pack(side="left")
-            self._reg_lbl(tk.Label(r, text=" *", font=(FONT_SEMI, 9), anchor="w"), "down", "panel2").pack(side="left")
+            star_lbl = self._reg_lbl(tk.Label(r, text=" *", font=(FONT_SEMI, 9), anchor="w"), "down", "panel2")
+            star_lbl.pack(side="left")
         else:
             main_lbl = self._reg_lbl(tk.Label(r, text=label, font=(FONT_UI, 8), anchor="w"), "muted", "panel2")
             main_lbl.pack(side="left")
+        cb = self._mk_combo(r, var, vals, w, self._update_rf_preview)
+        cb.pack(side="right")
         for prefix, fkey in [
             ("TX Power", "tx_pwr"), ("TX OCP", "tx_ocp"), ("Loai goi", "pkt"),
             ("ACK Power", "rx_pwr"), ("RX OCP", "rx_ocp"),
         ]:
             if label.startswith(prefix):
                 self._rf_field_lbls[fkey] = main_lbl
+                self._rf_field_rows[fkey] = r
+                self._rf_field_inputs[fkey] = cb
+                if star_lbl is not None:
+                    self._rf_field_stars[fkey] = star_lbl
                 break
-        cb = self._mk_combo(r, var, vals, w, self._update_rf_preview)
-        cb.pack(side="right")
         if label.endswith("*"):
             self._bat_lock_combos.append(cb)
 
     def _form_entry(self, parent: tk.Widget, label: str, var: tk.StringVar, w: int = 10) -> None:
         r = self._reg_frame(tk.Frame(parent), "panel2")
         r.pack(fill="x", pady=3)
+        star_lbl = None
         if label.endswith("*"):
             main_lbl = self._reg_lbl(tk.Label(r, text=label[:-1].rstrip(), font=(FONT_UI, 8), anchor="w"), "muted", "panel2")
             main_lbl.pack(side="left")
-            self._reg_lbl(tk.Label(r, text=" *", font=(FONT_SEMI, 9), anchor="w"), "down", "panel2").pack(side="left")
+            star_lbl = self._reg_lbl(tk.Label(r, text=" *", font=(FONT_SEMI, 9), anchor="w"), "down", "panel2")
+            star_lbl.pack(side="left")
         else:
             main_lbl = self._reg_lbl(tk.Label(r, text=label, font=(FONT_UI, 8), anchor="w"), "muted", "panel2")
             main_lbl.pack(side="left")
-        if label.startswith("Period"):
-            self._rf_field_lbls["tx_per"] = main_lbl
-        elif label.startswith("Timeout"):
-            self._rf_field_lbls["rx_to"] = main_lbl
         e = tk.Entry(r, textvariable=var, width=w, relief="solid", bd=1, font=("Consolas", 9))
         e.bind("<KeyRelease>", lambda _e: self._update_rf_preview())
         self._themed_entries.append(e)
         e.pack(side="right")
+        fkey = "tx_per" if label.startswith("Period") else ("rx_to" if label.startswith("Timeout") else "")
+        if fkey:
+            self._rf_field_lbls[fkey] = main_lbl
+            self._rf_field_rows[fkey] = r
+            self._rf_field_inputs[fkey] = e
+            if star_lbl is not None:
+                self._rf_field_stars[fkey] = star_lbl
         if label.endswith("*"):
             self._bat_lock_widgets.append(e)
 
@@ -1180,26 +1202,40 @@ class LoraLoggerDesktopApp:
         self._blink_keys = [k for k in keys if k in self._rf_field_lbls]
         if not self._blink_keys:
             return
-        self._blink_ticks = 6 # Nhap nhay cham 6 nhip x 650ms (~4 giay)
+        self._blink_ticks = 8  # Nhap nhay xanh duong CA DONG 8 nhip x 550ms (~4.4 giay)
         self._step_blink_fields()
 
     def _step_blink_fields(self) -> None:
         T = self.T
-        on = (self._blink_ticks % 2 == 0)
+        on = (self._blink_ticks > 0) and (self._blink_ticks % 2 == 0)
+        blink_bg = "#1d4ed8"
+        touched_rows = set()
         for k in self._blink_keys:
+            row = self._rf_field_rows.get(k)
             lbl = self._rf_field_lbls.get(k)
-            if not lbl:
-                continue
-            if self._blink_ticks > 0 and on:
-                lbl.configure(bg="#2563eb", fg="#ffffff")
-            else:
+            star = self._rf_field_stars.get(k)
+            inp = self._rf_field_inputs.get(k)
+            if row is not None and row not in touched_rows:
+                row.configure(bg=blink_bg if on else T["panel2"])
+                touched_rows.add(row)
+            if lbl is not None:
                 base_fg = T["down"] if k in ("sf", "bw", "cr", "pre") else T["muted"]
-                lbl.configure(bg=T["panel2"], fg=base_fg)
+                lbl.configure(bg=blink_bg if on else T["panel2"], fg="#ffffff" if on else base_fg)
+            if star is not None:
+                star.configure(bg=blink_bg if on else T["panel2"], fg="#fde047" if on else T["down"])
+            if inp is not None:
+                if isinstance(inp, ttk.Combobox):
+                    inp.configure(style="Blink.TCombobox" if on else "TCombobox")
+                elif isinstance(inp, tk.Entry):
+                    if on:
+                        inp.configure(bg=blink_bg, fg="#ffffff", disabledbackground=blink_bg, disabledforeground="#ffffff")
+                    else:
+                        inp.configure(bg=T["entry_bg"], fg=T["entry_fg"], disabledbackground=T["panel2"], disabledforeground=T["muted"])
         if self._blink_ticks <= 0:
             self._blink_after_id = None
             return
         self._blink_ticks -= 1
-        self._blink_after_id = self.root.after(650, self._step_blink_fields)
+        self._blink_after_id = self.root.after(550, self._step_blink_fields)
 
     # ------------------------------------------------------------------ Theme
     def _toggle_theme(self) -> None:
@@ -1225,6 +1261,14 @@ class LoraLoggerDesktopApp:
                   foreground=[("readonly", T["entry_fg"]), ("disabled", T["muted"])],
                   selectbackground=[("readonly", T["sel_bg"])],
                   selectforeground=[("readonly", T["fg"])])
+        # Style nhap nhay xanh duong ro net ca khi o dang bi khoa (disabled) luc bat ADR!
+        style.configure("Blink.TCombobox", fieldbackground="#1d4ed8", background="#2563eb",
+                        foreground="#ffffff", arrowcolor="#ffffff", font=(FONT_SEMI, 9))
+        style.map("Blink.TCombobox",
+                  fieldbackground=[("readonly", "#1d4ed8"), ("disabled", "#1d4ed8")],
+                  foreground=[("readonly", "#ffffff"), ("disabled", "#ffffff")],
+                  selectbackground=[("readonly", "#1d4ed8")],
+                  selectforeground=[("readonly", "#ffffff")])
         style.configure("Treeview", background=T["canvas"], foreground=T["fg"],
                         fieldbackground=T["canvas"], rowheight=26, borderwidth=0, font=(FONT_UI, 9))
         style.configure("Treeview.Heading", background=T["panel2"], foreground=T["fg"],
@@ -2918,20 +2962,25 @@ class LoraLoggerDesktopApp:
             self.rf_bw_var.set(bw_lbl)
             self.rf_cr_var.set(f"4/{cr}")
             self.tx_pwr_var.set(str(pwr))
+            try:
+                pwr_i = int(pwr)
+                auto_ocp = "240" if pwr_i >= 18 else ("180" if pwr_i >= 14 else ("140" if pwr_i >= 10 else "100"))
+                self.tx_ocp_var.set(auto_ocp)
+            except Exception:
+                pass
             if ota.get("pre") is not None:
                 self.rf_pre_var.set(str(ota.get("pre")))
             self.tx_per_var.set(str(per_ms))
             self.rx_to_var.set(str(per_ms * 2 + 1500))
             self.tx_pkt_var.set(pkt_lbl)
             new_cfg = self._parse_rf_split()
-            changed_keys = [k for k in ("sf", "bw", "cr", "pre", "tx_pwr", "pkt", "tx_per") if old_cfg.get(k) != new_cfg.get(k)]
+            changed_keys = [k for k in ("sf", "bw", "cr", "pre", "tx_pwr", "tx_ocp", "pkt", "tx_per") if old_cfg.get(k) != new_cfg.get(k)]
             self._update_rf_preview(commit=True)
-            lbl_map = {"sf": "SF", "bw": "BW", "cr": "CR", "pre": "Pre", "tx_pwr": "Pwr", "pkt": "Goi", "tx_per": "Per"}
+            lbl_map = {"sf": "SF", "bw": "BW", "cr": "CR", "pre": "Pre", "tx_pwr": "Pwr", "tx_ocp": "OCP", "pkt": "Goi", "tx_per": "Per"}
             chg_txt = ",".join(lbl_map[k] for k in changed_keys) if changed_keys else "ADR"
             self._record_cfg_history(f"AUTO ADR [{chg_txt}]", new_cfg)
             self._update_hist_ota("✓ TX TU CHUYEN", "ota_ok", ota)
-            if changed_keys:
-                self._flash_changed_fields(changed_keys)
+            self._flash_changed_fields(changed_keys or ["sf", "tx_pwr", "tx_per"])
             self.ota_status_lbl.configure(text=f"⚡ [{ts}] TX TU CHUYEN (ADR): {desc}", fg=self.T["info"])
             self.foot_lbl.configure(text=f"AUTO ADR: TX & RX da tu chuyen sang {desc}")
             self._append_log("INFO", f"[{ts}] ⚡ AUTO ADR: TX tu dong doi sang {desc} (thay doi: {chg_txt})")
