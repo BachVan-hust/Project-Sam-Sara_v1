@@ -136,7 +136,7 @@ void QrsDetector::reset() {
   learning_ = true; learn_max_ = 0; learn_sum_ = 0;
   in_qrs_ = false; qrs_mwi_max_ = 0; r_abs_max_ = 0; r_idx_ = 0; qrs_start_ = 0;
   last_r_idx_ = 0; have_last_r_ = false; last_beat_n_ = 0;
-  last_rr_ms_ = 0; beats_ = 0;
+  last_rr_ms_ = 0; last_peak_mv_ = 0; beats_ = 0;
 }
 
 bool QrsDetector::step(float x) {
@@ -212,7 +212,10 @@ bool QrsDetector::step(float x) {
     bool ended = (mwi < 0.5f * thr) || (n_ - qrs_start_ > QRS_MAX_LEN);
     if (ended) {
       in_qrs_ = false;
+      // Loai dinh gia: phai vuot san bien do MIN_R_MV VA nang luong QRS >= 2.0x nhieu nen!
       if (r_abs_max_ < MIN_R_MV) return false;
+      if (npki_ > 1e-4f && qrs_mwi_max_ < 2.0f * npki_) return false;
+      last_peak_mv_ = r_abs_max_;
       spki_ = 0.125f * qrs_mwi_max_ + 0.875f * spki_;
       if (have_last_r_) {
         last_rr_ms_ = (float)(r_idx_ - last_r_idx_) * 1000.0f / FS;

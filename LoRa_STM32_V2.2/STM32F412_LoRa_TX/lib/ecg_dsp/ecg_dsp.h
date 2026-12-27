@@ -54,6 +54,12 @@ public:
   bool step(float x_mV);
   float lastRR() const { return last_rr_ms_; }
   uint32_t beats() const { return beats_; }
+  float spki() const { return spki_; }
+  float npki() const { return npki_; }
+  float lastPeakMv() const { return last_peak_mv_; }
+  bool  isLearning() const { return learning_; }
+  // Ty le nang luong QRS / nhieu nen (muc tieu >= 2.0x de xac nhan ALIVE)
+  float qrsSnrRatio() const { return (npki_ > 1e-4f) ? (spki_ / npki_) : (spki_ > 0.0f ? 10.0f : 0.0f); }
 
 private:
   static constexpr int MWI_N  = 75;   // 150 ms
@@ -79,6 +85,7 @@ private:
   bool  have_last_r_;
   uint32_t last_beat_n_;
   float last_rr_ms_;
+  float last_peak_mv_;
   uint32_t beats_;
 };
 

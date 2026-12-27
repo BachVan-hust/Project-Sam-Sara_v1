@@ -1680,10 +1680,10 @@ class LoraLoggerDesktopApp:
         st = self.m1_status
         st_col = T["up"] if st == "ALIVE" else (T["warn"] if st == "LEAD_OFF" else (T["down"] if st == "NO_PULSE" else (T["info"] if st == "UNKNOWN" else T["muted"])))
         st_desc = {
-            "ALIVE": "Phat hien tin hieu ECG on dinh (da xac nhan >= 3 nhip hop le)",
-            "LEAD_OFF": "Tuot dien cuc / khong tiep xuc da — kiem tra day LA/RA",
-            "NO_PULSE": "Mat nhip keo dai — can kiem tra ngay",
-            "UNKNOWN": "Chua du 3 nhip hop le hoac dang tam dung ECG (STOP) — khong bao ALIVE gia",
+            "ALIVE": "ECG_ACTIVITY — Dien cuc tot, QRS hop le >= 3 nhip, SNR >= 2x (co hoat dong dien tim)",
+            "LEAD_OFF": "LEAD_OFF — Tuot dien cuc (LO+/LO-) — khong phan tich mat nhip, kiem tra day LA/RA/RL",
+            "NO_PULSE": "NO_QRS_DETECTED — Mat QRS >= 4.0s (dien cuc tot, tin hieu khong bao hoa) — CAN XAC MINH NGAY",
+            "UNKNOWN": "SIGNAL_INVALID — Bao hoa ADC / nhieu nen cao / dang hoc nguong — khong ket luan sai",
             "CHO M1": "Chua nhan goi 8B. Ket noi RX va chuyen TX sang '8B Status' (hoac bam 's').",
         }.get(st, st)
 

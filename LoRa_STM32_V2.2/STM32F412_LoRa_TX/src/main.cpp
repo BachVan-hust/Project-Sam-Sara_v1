@@ -57,15 +57,23 @@ static uint8_t  ecgDecimCnt     = 0;
 static float    ecgDecimSum     = 0.0f;
 static float    ecgDecimPrev    = 0.0f;
 static uint32_t ecgLastBeatMs   = 0;
-static uint32_t ecgMonStartMs   = 0;      // Moc bat dau theo doi lien tuc (reset khi tuot dien cuc / sau STOP)
+static uint32_t ecgMonStartMs   = 0;      // Moc bat dau theo doi lien tuc (reset khi tuot dien cuc / bao hoa / sau STOP)
 static uint8_t  ecgBeatRun      = 0;      // So nhip hop le lien tiep ke tu lan mat nhip gan nhat
+static float    ecgLastValidRr  = 0.0f;   // RR gan nhat de kiem tra do hop ly chuoi nhip (chong dinh nhieu van dong)
+static uint32_t ecgLoHighMs     = 0;      // Moc cuoi cung LO+/LO- o muc HIGH (debounce 300 ms)
+static uint32_t ecgSqiBadUntil  = 0;      // Moc het han trang thai SIGNAL_INVALID do bao hoa ADC
 static constexpr uint8_t  ALIVE_MIN_BEATS  = 3;
-static constexpr uint32_t NO_PULSE_MS      = 3500UL;
-static constexpr uint32_t FIRST_BEAT_MS    = 10000UL; // Dien cuc bam ma 10 s chua tim duoc nhip -> NO_PULSE
+static constexpr uint32_t NO_PULSE_MS      = 4000UL; // 4.0 s mat QRS (nam giua nguong 3-5 s) -> NO_PULSE
+static constexpr uint32_t FIRST_BEAT_MS    = 6000UL; // 6.0 s sau khi hoc nguong ma khong co QRS (SQI tot) -> NO_PULSE
+static constexpr uint32_t LO_DEBOUNCE_MS   = 300UL;  // Giữ LEAD_OFF 300 ms sau khi LO nhả (chống nhấp nháy)
 static constexpr uint32_t ALERT_HOLD_MS    = 30000UL; // Giu canh bao them 30 s sau khi co nhip lai (chong nhay)
+static constexpr uint16_t ADC_SAT_LOW      = 40U;    // Nguong bao hoa thap 12-bit (< 1%)
+static constexpr uint16_t ADC_SAT_HIGH     = 4055U;  // Nguong bao hoa cao 12-bit (> 99%)
 static bool     noPulseAlert    = false;  // Canh bao tu ECG that (khac ecgAlertNow = co thu cong tu phim 'e' / RX)
 static uint32_t noPulseSeenMs   = 0;
 static bool     txNow           = false;  // Gui ngay khi vua phat hien NO_PULSE, khong cho het chu ky
+static uint8_t  noPulseRepeatCnt = 0;     // Lap them 1 goi 8B du phong sau 1.5s khi vua bao NO_PULSE
+static uint32_t noPulseRepeatAt  = 0;
 static uint16_t realHrX10       = 0;
 static uint16_t realRrMs        = 0;
 static uint16_t realRmssdX10    = 0;
@@ -159,6 +167,17 @@ static bool initEcgTimerAdcDma500Hz() {
 
 static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) {
   uint32_t now = millis();
+  // BUOC 2 (SQI): Kiem tra bao hoa ADC (bat buoc) truoc khi ket luan QRS!
+  uint16_t satCnt = 0;
+  for (uint16_t i = 0; i < count; i++) {
+    uint16_t raw = samples[i];
+    if (raw <= ADC_SAT_LOW || raw >= ADC_SAT_HIGH) satCnt++;
+  }
+  bool saturated = (satCnt * 10U > count); // > 10% mau cham rail 0V hoac 3.3V -> SIGNAL_INVALID
+  if (saturated) {
+    ecgSqiBadUntil = now + 1500UL;
+  }
+
   for (uint16_t i = 0; i < count; i++) {
     // Quy doi ADC 12-bit sang mV quanh 0 (-1650..+1650 mV) cho ecg_dsp
     float xMv = ((float)samples[i] - 2048.0f) * (3300.0f / 4095.0f);
@@ -180,12 +199,19 @@ static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) 
       ecgRingHead = (uint16_t)((ecgRingHead + 1U) % LORA_FAST_SAMPLES);
     }
 
-    if (!loOff && ecgQrs.step(afterNotch)) {
+    // Chi xac nhan QRS khi KHONG tuot dien cuc va KHONG bao hoa ADC
+    if (!loOff && !saturated && ecgQrs.step(afterNotch)) {
       float rr = ecgQrs.lastRR();
       if (rr >= 300.0f && rr <= 2000.0f) {
-        ecgHrv.addRR(rr);
-        ecgLastBeatMs = now;
-        if (ecgBeatRun < 255) ecgBeatRun++;
+        // Kiem tra tinh hop ly chuoi RR: tranh dinh nhieu van dong nhay RR loan xa
+        bool rrConsistent = (ecgLastValidRr <= 0.0f) ||
+                            (rr >= 0.45f * ecgLastValidRr && rr <= 2.2f * ecgLastValidRr);
+        ecgLastValidRr = (ecgLastValidRr <= 0.0f) ? rr : (0.7f * ecgLastValidRr + 0.3f * rr);
+        if (rrConsistent) {
+          ecgHrv.addRR(rr);
+          ecgLastBeatMs = now;
+          if (ecgBeatRun < 255) ecgBeatRun++;
+        }
       }
     }
   }
@@ -196,9 +222,10 @@ static void restartEcgChain() {
   ecgPre.reset();
   ecgQrs.reset();
   ecgHrv.reset();
-  ecgLastBeatMs = 0;
-  ecgBeatRun    = 0;
-  ecgMonStartMs = millis();
+  ecgLastBeatMs  = 0;
+  ecgBeatRun     = 0;
+  ecgLastValidRr = 0.0f;
+  ecgMonStartMs  = millis();
   realHrX10 = 0; realRrMs = 0; realRmssdX10 = 0; realSdnnX10 = 0;
 }
 
@@ -208,27 +235,35 @@ static void sampleRealEcgIfDue() {
   uint8_t mask = ecgDmaMask;
   ecgDmaMask = 0;
   interrupts();
-  if (noPulseAlert && curStatus != STATUS_NO_PULSE && millis() - noPulseSeenMs > ALERT_HOLD_MS) noPulseAlert = false;
+  uint32_t now = millis();
+  if (noPulseAlert && curStatus != STATUS_NO_PULSE && now - noPulseSeenMs > ALERT_HOLD_MS) noPulseAlert = false;
+  if (noPulseRepeatCnt > 0 && now >= noPulseRepeatAt) {
+    noPulseRepeatCnt--;
+    txNow = true;
+  }
   static uint32_t lastDmaMs = 0;
   if (mask == 0) {
     // ADC/DMA/TIM2 ngung cap mau: khong con can cu nao de noi ALIVE hay NO_PULSE
-    if (millis() - lastDmaMs > 1000UL && (curStatus == STATUS_ALIVE || curStatus == STATUS_NO_PULSE)) {
+    if (now - lastDmaMs > 1000UL && (curStatus == STATUS_ALIVE || curStatus == STATUS_NO_PULSE)) {
       restartEcgChain();
       curStatus = STATUS_UNKNOWN;
-      Serial.println("# [F412 TX] LOI: ADC/DMA ngung cap mau ECG -> trang thai UNKNOWN");
+      if (usbTxOk()) Serial.println("# [F412 TX] LOI: ADC/DMA ngung cap mau ECG -> SIGNAL_INVALID");
     }
     return;
   }
-  lastDmaMs = millis();
+  lastDmaMs = now;
 
-  bool loOff = autoLeadOff &&
-               ((digitalRead(PIN_ECG_LO_M) == HIGH) || (digitalRead(PIN_ECG_LO_P) == HIGH));
+  // BUOC 1: Kiem tra dien cuc LO+/LO- co debounce 300 ms (uu tien tuyet doi!)
+  bool rawLoOff = autoLeadOff &&
+                  ((digitalRead(PIN_ECG_LO_M) == HIGH) || (digitalRead(PIN_ECG_LO_P) == HIGH));
+  if (rawLoOff) ecgLoHighMs = now;
+  bool loOff = rawLoOff || (autoLeadOff && ecgLoHighMs > 0 && (now - ecgLoHighMs < LO_DEBOUNCE_MS));
   bool prevLo = realLeadOff;
   realLeadOff = loOff;
 
   if (loOff) {
     if (!prevLo) restartEcgChain();
-    ecgMonStartMs = millis();
+    ecgMonStartMs = now;
     curStatus = STATUS_LEAD_OFF;
   }
 
@@ -236,6 +271,16 @@ static void sampleRealEcgIfDue() {
   if (mask & 0x02) processEcgHalf(&ecgDmaBuf[ECG_DMA_HALF], ECG_DMA_HALF, loOff);
 
   if (loOff) return;
+
+  // BUOC 2: Kiem tra chat luong tin hieu (SQI) — bao hoa ADC hoac dang hoc nguong -> SIGNAL_INVALID (UNKNOWN)
+  bool sqiBad = (ecgSqiBadUntil > 0 && now < ecgSqiBadUntil);
+  if (sqiBad) {
+    ecgBeatRun = 0;
+    ecgMonStartMs = now; // Khong duoc ket luan NO_PULSE khi tin hieu dang bao hoa!
+    curStatus = STATUS_UNKNOWN;
+    realHrX10 = 0; realRrMs = 0; realRmssdX10 = 0; realSdnnX10 = 0;
+    return;
+  }
 
   float bpm   = ecgHrv.bpm();
   float rr    = ecgHrv.lastRR();
@@ -247,14 +292,17 @@ static void sampleRealEcgIfDue() {
   realSdnnX10  = (sdnn  >= 0.0f) ? (uint16_t)(sdnn  * 10.0f + 0.5f) : 0;
   realRmssdX10 = (rmssd >= 0.0f) ? (uint16_t)(rmssd * 10.0f + 0.5f) : 0;
 
-  uint32_t now = millis();
-  bool lost = (ecgLastBeatMs > 0) ? (now - ecgLastBeatMs > NO_PULSE_MS)
-                                  : (now - ecgMonStartMs > FIRST_BEAT_MS);
+  // BUOC 3: Quyet dinh thich nghi ALIVE (ECG_ACTIVITY) vs NO_PULSE (NO_QRS) vs UNKNOWN (SIGNAL_INVALID)
+  bool snrOk = (ecgQrs.qrsSnrRatio() >= 2.0f);
+  bool lost  = !ecgQrs.isLearning() &&
+               ((ecgLastBeatMs > 0) ? (now - ecgLastBeatMs > NO_PULSE_MS)
+                                    : (now - ecgMonStartMs > FIRST_BEAT_MS));
   if (lost) {
     ecgBeatRun = 0;
+    ecgLastValidRr = 0.0f;
     ecgHrv.reset(); // RR cu truoc khi mat nhip khong duoc tron vao HR/HRV sau nay
     curStatus = STATUS_NO_PULSE;
-  } else if (ecgBeatRun >= ALIVE_MIN_BEATS) {
+  } else if (ecgBeatRun >= ALIVE_MIN_BEATS && snrOk) {
     curStatus = STATUS_ALIVE;
   } else if (curStatus != STATUS_NO_PULSE) {
     curStatus = STATUS_UNKNOWN;
@@ -264,7 +312,11 @@ static void sampleRealEcgIfDue() {
   }
 
   if (curStatus == STATUS_NO_PULSE) {
-    if (!noPulseAlert) txNow = true;
+    if (!noPulseAlert) {
+      txNow = true;
+      noPulseRepeatCnt = 1;
+      noPulseRepeatAt  = now + 1500UL; // Gui lap 1 goi 8B sau 1.5s de chac chan RX nhan duoc canh bao!
+    }
     noPulseAlert  = true;
     noPulseSeenMs = now;
   }
@@ -861,24 +913,11 @@ static void sendPacket() {
     return;
   }
 
-  // Hybrid Event-Driven M1:
-  //   - Binh thuong o M1 (8B Status / 32B Vitals): gui 8B sieu gon (ToA ngan, chong nhieu tot, tiet kiem pin)
-  //   - Khi phat hien bat thuong (NO_PULSE hoac HR < 50 / HR > 120 bpm hoac ECG Alert):
-  //     tu dong chen 2 goi 220B ECG (neu SF <= 10, an toan IWDG) hoac 2 goi 32B Vitals (neu SF11/12) de RX xac minh!
+  // Uu tien 100% goi 8B Status cho M1 (khong chen 220B raw ECG -> ToA ngan, do tin cay cao nhat):
+  // Moi quyet dinh ALIVE / NO_PULSE / LEAD_OFF / SIGNAL_INVALID deu da duoc xu ly ngam bang Adaptive ECG Engine!
   uint8_t sendPktType = activeCfg.pktType;
-  if (activeCfg.pktType == 3 || activeCfg.pktType == 1) {
-    bool ecgAbnormal = medicalAlert() ||
-                       (!realLeadOff && realHrX10 > 0 && (realHrX10 < 500 || realHrX10 > 1200));
-    if (ecgAbnormal && !m1WasAbnormal) {
-      m1EventWaveBurst = 2;
-      Serial.println("# [F412 V2] M1 HYBRID EVENT: Phat hien bat thuong ECG -> chen 2 goi xac minh!");
-    }
-    m1WasAbnormal = ecgAbnormal;
-    if (m1EventWaveBurst > 0) {
-      m1EventWaveBurst--;
-      sendPktType = limitPktType((activeCfg.sf <= 10) ? 2 : 1, activeCfg.sf, activeCfg.bwHz, activeCfg.crDenom, activeCfg.preambleLen); // SF<=10: gui song 220B; SF11/12: gui 32B Vitals an toan IWDG!
-    }
-  }
+  (void)m1EventWaveBurst;
+  (void)m1WasAbnormal;
 
   if (sendPktType == 3) {
     // Duty-Cycle AD8232: bat nhanh truoc khi phat goi 8B -> tat ngay sau khi do (< 1 uA)
