@@ -1,6 +1,6 @@
 # LoRaECG V2.2
 
-Bản nâng cấp độc lập dựa trên `LoRa_STM32_V2.1`, bổ sung **Closed-Loop Hardware ADR Truth & Auto-Resync** (chống phông bạt trạng thái ADR khi TX tự khởi động lại hoặc PC mới kết nối), tích hợp sẵn 41 điểm đo bản đồ ĐHBK (`26/12/2026`), đã biên dịch thành công cả hai firmware TX/RX bằng PlatformIO và kiểm tra chạy thực tế trên Windows.
+Bản nâng cấp độc lập kết hợp **Backend/Firmware V2.1 + V2.2** (Protocol v2, `limitPktType()`, `UNKNOWN`, `MIN_R_MV=40`, `rst`, `CFG_CTRL_ONLY`, RX startup fallback, Auto-Regain, Closed-Loop Hardware ADR Truth) với **giao diện Local App V2 quen thuộc** (đồng hồ đếm ngược pin TX, sparklines bên trái, thẻ ADR & Power phía trên, khóa + nhấp nháy xanh ô thông số bên phải, 4 tab lịch sử phía dưới, bản đồ 2D ĐHBK 41 điểm đo).
 Thư mục `LoRa_STM32_LowPower_V2_OTA` (`LoRa_STM32_V2`) được giữ nguyên hoàn toàn không can thiệp. Thiết bị nghiên cứu, không phải thiết bị y tế.
 
 > **Phải nạp lại CẢ HAI mạch (TX + RX).** Giao thức version 2: RX bản V2 sẽ bỏ qua gói 32 B và 220 B của TX V2.2.

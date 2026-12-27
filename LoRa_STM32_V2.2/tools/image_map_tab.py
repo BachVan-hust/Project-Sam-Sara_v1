@@ -112,6 +112,7 @@ class ImageMapTab(tk.Frame):
         log_dir: str,
         get_packets: Callable[[], List[Dict[str, Any]]],
         get_rf_state: Callable[[], Tuple[Dict[str, Any], Dict[str, Any]]],
+        on_back: Callable[[], None],
         on_log: Callable[[str, str], None],
         theme: Dict[str, str],
     ) -> None:
@@ -120,6 +121,7 @@ class ImageMapTab(tk.Frame):
         self.store_path = os.path.join(log_dir, "map_survey_points_2d.json")
         self.get_packets = get_packets
         self.get_rf_state = get_rf_state
+        self.on_back = on_back
         self.on_log = on_log
         self.T = theme
 
@@ -306,23 +308,26 @@ class ImageMapTab(tk.Frame):
         # Header bar
         self.hdr = tk.Frame(self, padx=10, pady=6, highlightthickness=1)
         self.hdr.pack(fill="x")
-        self.hdr_title = tk.Label(self.hdr, text="Bản đồ ĐHBK", font=(FONT_SEMI, 10))
+        self.back_btn = tk.Button(self.hdr, text="← Quay lại Terminal", command=self.on_back,
+                                  relief="flat", cursor="hand2", padx=10, pady=4, font=(FONT_SEMI, 9))
+        self.back_btn.pack(side="left", padx=(0, 10))
+        self.hdr_title = tk.Label(self.hdr, text="Bản đồ ĐHBK (2D)", font=(FONT_SEMI, 10))
         self.hdr_title.pack(side="left", padx=(0, 8))
-        self.sheet_lbl = tk.Label(self.hdr, text="Buổi đo", font=(FONT_SEMI, 9))
+        self.sheet_lbl = tk.Label(self.hdr, text="Sheet:", font=(FONT_SEMI, 8))
         self.sheet_lbl.pack(side="left", padx=(4, 2))
-        self.sheet_cb = ttk.Combobox(self.hdr, textvariable=self.sheet_var, state="readonly", width=18, font=(FONT_UI, 9))
+        self.sheet_cb = ttk.Combobox(self.hdr, textvariable=self.sheet_var, state="readonly", width=18, font=(FONT_UI, 8))
         self.sheet_cb.pack(side="left", padx=2)
         self.sheet_cb.bind("<<ComboboxSelected>>", self._on_sheet_change)
-        self.new_sheet_btn = tk.Button(self.hdr, text="Buổi đo mới", command=self._create_new_sheet,
-                                       relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_SEMI, 9))
+        self.new_sheet_btn = tk.Button(self.hdr, text="+ Bản đồ mới", command=self._create_new_sheet,
+                                       relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_SEMI, 8))
         self.new_sheet_btn.pack(side="left", padx=(4, 2))
-        self.del_sheet_btn = tk.Button(self.hdr, text="Xóa buổi này", command=self._delete_current_sheet,
-                                       relief="flat", cursor="hand2", padx=7, pady=4, font=(FONT_UI, 9))
+        self.del_sheet_btn = tk.Button(self.hdr, text="Xóa sheet", command=self._delete_current_sheet,
+                                       relief="flat", cursor="hand2", padx=7, pady=4, font=(FONT_UI, 8))
         self.del_sheet_btn.pack(side="left", padx=2)
-        self.hdr_hint = tk.Label(self.hdr, text="Bấm để chọn điểm, cuộn để phóng to", font=(FONT_UI, 9))
+        self.hdr_hint = tk.Label(self.hdr, text="• Click chọn điểm • Cuộn để zoom in", font=(FONT_UI, 8))
         self.hdr_hint.pack(side="left", padx=(8, 0))
-        self.export_btn = tk.Button(self.hdr, text="Xuất CSV", command=self._export_csv,
-                                    relief="flat", cursor="hand2", padx=10, pady=4, font=(FONT_SEMI, 9))
+        self.export_btn = tk.Button(self.hdr, text="Xuất CSV Đo đạc", command=self._export_csv,
+                                    relief="flat", cursor="hand2", padx=10, pady=4, font=(FONT_SEMI, 8))
         self.export_btn.pack(side="right", padx=2)
 
         # Body split
@@ -352,96 +357,95 @@ class ImageMapTab(tk.Frame):
                                    font=(FONT_SEMI, 10), command=lambda: self._zoom_center(1 / 1.3))
         self.z_out_btn.pack(fill="x")
         self.z_rst_btn = tk.Button(self.zoom_box, text="1x", width=3, relief="flat", cursor="hand2",
-                                   font=(FONT_SEMI, 9), command=self._reset_view)
+                                   font=(FONT_SEMI, 8), command=self._reset_view)
         self.z_rst_btn.pack(fill="x")
         self.zoom_box.place(relx=0.985, rely=0.97, anchor="se")
 
-        self.zoom_lbl = tk.Label(self.canvas, text="1.0x (Toàn bản đồ)", font=(FONT_SEMI, 9), padx=8, pady=3)
+        self.zoom_lbl = tk.Label(self.canvas, text="1.0x (Toàn bản đồ)", font=(FONT_SEMI, 8), padx=8, pady=3)
         self.zoom_lbl.place(x=10, y=10, anchor="nw")
 
         # Right panel (same 3 sections as previous map)
-        px = self._px = lambda n: int(n * max(1.0, self.winfo_fpixels("1i") / 96.0))
-        self.right = tk.Frame(self.body, width=px(392), highlightthickness=1)
+        self.right = tk.Frame(self.body, width=348, highlightthickness=1)
         self.right.pack(side="right", fill="y")
         self.right.pack_propagate(False)
 
         # Section 1: Selected point
         self.sec_loc = tk.Frame(self.right, padx=10, pady=8, highlightthickness=1)
         self.sec_loc.pack(fill="x", padx=8, pady=(8, 6))
-        self.sec1_title = tk.Label(self.sec_loc, text="1. Vị trí đang chọn", font=(FONT_SEMI, 11, "bold"))
+        self.sec1_title = tk.Label(self.sec_loc, text="1. VỊ TRÍ ĐANG CHỌN TRÊN BẢN ĐỒ", font=(FONT_SEMI, 8))
         self.sec1_title.pack(anchor="w", pady=(0, 4))
 
         r1 = tk.Frame(self.sec_loc)
         r1.pack(fill="x", pady=2)
-        self.loc_lbl1 = tk.Label(r1, text="Tên điểm:", font=(FONT_UI, 9), width=9, anchor="w")
+        self.loc_lbl1 = tk.Label(r1, text="Tên điểm:", font=(FONT_UI, 8), width=9, anchor="w")
         self.loc_lbl1.pack(side="left")
         self.loc_name_entry = tk.Entry(r1, textvariable=self.loc_name_var, relief="solid", bd=1, font=(FONT_UI, 9))
         self.loc_name_entry.pack(side="left", fill="x", expand=True)
 
         r2 = tk.Frame(self.sec_loc)
         r2.pack(fill="x", pady=2)
-        self.loc_lbl2 = tk.Label(r2, text="Ghi chú:", font=(FONT_UI, 9), width=9, anchor="w")
+        self.loc_lbl2 = tk.Label(r2, text="Ghi chú:", font=(FONT_UI, 8), width=9, anchor="w")
         self.loc_lbl2.pack(side="left")
         self.loc_note_entry = tk.Entry(r2, textvariable=self.loc_note_var, relief="solid", bd=1, font=(FONT_UI, 9))
         self.loc_note_entry.pack(side="left", fill="x", expand=True)
 
-        self.coord_lbl = tk.Label(self.sec_loc, text="Click vào bản đồ để chọn vị trí đo", font=(FONT_UI, 9), anchor="w")
+        self.coord_lbl = tk.Label(self.sec_loc, text="Click vào bản đồ để chọn vị trí đo", font=(FONT_UI, 8), anchor="w")
         self.coord_lbl.pack(fill="x", pady=(3, 4))
 
         rx_row = tk.Frame(self.sec_loc)
         rx_row.pack(fill="x")
         self.set_rx_btn = tk.Button(rx_row, text="Đặt làm Trạm RX (gốc)", command=self._set_rx_origin,
-                                    relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_SEMI, 9))
+                                    relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_SEMI, 8))
         self.set_rx_btn.pack(side="left", fill="x", expand=True, padx=(0, 3))
         self.clr_rx_btn = tk.Button(rx_row, text="Bỏ mốc RX", command=self._clear_rx_origin,
-                                    relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_UI, 9))
+                                    relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_UI, 8))
         self.clr_rx_btn.pack(side="left")
         self._sec1_rows = [r1, r2, rx_row]
 
         # Section 2: Time-window measurement
         self.sec_time = tk.Frame(self.right, padx=10, pady=8, highlightthickness=1)
         self.sec_time.pack(fill="x", padx=8, pady=(0, 6))
-        self.sec2_title = tk.Label(self.sec_time, text="2. Đo trong khoảng thời gian", font=(FONT_SEMI, 11, "bold"))
+        self.sec2_title = tk.Label(self.sec_time, text="2. LƯU THÔNG SỐ THEO MIỀN THỜI GIAN", font=(FONT_SEMI, 8))
         self.sec2_title.pack(anchor="w", pady=(0, 4))
 
         live_row = tk.Frame(self.sec_time)
         live_row.pack(fill="x", pady=2)
-        self.live_lbl = tk.Label(live_row, text="Đo trực tiếp (giây):", font=(FONT_UI, 9), anchor="w")
+        self.live_lbl = tk.Label(live_row, text="Đo trực tiếp (giây):", font=(FONT_UI, 8), anchor="w")
         self.live_lbl.pack(side="left")
         self.live_entry = tk.Entry(live_row, textvariable=self.live_dur_var, width=5, relief="solid", bd=1, font=(FONT_MONO, 9), justify="center")
         self.live_entry.pack(side="left", padx=4)
         self.live_btn = tk.Button(live_row, text="Bắt đầu đo", command=self._toggle_live_capture,
-                                  relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_SEMI, 9))
+                                  relief="flat", cursor="hand2", padx=8, pady=4, font=(FONT_SEMI, 8))
         self.live_btn.pack(side="left", fill="x", expand=True)
 
         q_row = tk.Frame(self.sec_time)
         q_row.pack(fill="x", pady=3)
-        self.q_lbl = tk.Label(q_row, text="Chọn nhanh:", font=(FONT_UI, 9), anchor="w")
+        self.q_lbl = tk.Label(q_row, text="Chọn nhanh:", font=(FONT_UI, 8), anchor="w")
         self.q_lbl.pack(side="left", padx=(0, 4))
         self._q_btns: List[tk.Button] = []
         for label, secs in [("30s", 30), ("1p", 60), ("5p", 300), ("Tất cả", 0)]:
             b = tk.Button(q_row, text=label, command=lambda s=secs: self._set_quick_range(s),
-                          relief="flat", cursor="hand2", padx=6, pady=2, font=(FONT_UI, 9))
+                          relief="flat", cursor="hand2", padx=6, pady=2, font=(FONT_UI, 8))
             b.pack(side="left", padx=2)
             self._q_btns.append(b)
 
         t_row = tk.Frame(self.sec_time)
         t_row.pack(fill="x", pady=2)
-        self.tf_lbl = tk.Label(t_row, text="Từ:", font=(FONT_UI, 9))
+        self.tf_lbl = tk.Label(t_row, text="Từ:", font=(FONT_UI, 8))
         self.tf_lbl.pack(side="left")
         self.t_start_entry = tk.Entry(t_row, textvariable=self.t_start_var, width=9, relief="solid", bd=1, font=(FONT_MONO, 9), justify="center")
         self.t_start_entry.pack(side="left", padx=(2, 8))
-        self.tt_lbl = tk.Label(t_row, text="Đến:", font=(FONT_UI, 9))
+        self.tt_lbl = tk.Label(t_row, text="Đến:", font=(FONT_UI, 8))
         self.tt_lbl.pack(side="left")
         self.t_end_entry = tk.Entry(t_row, textvariable=self.t_end_var, width=9, relief="solid", bd=1, font=(FONT_MONO, 9), justify="center")
         self.t_end_entry.pack(side="left", padx=2)
         self.t_start_entry.bind("<KeyRelease>", lambda _e: self._update_range_preview())
         self.t_end_entry.bind("<KeyRelease>", lambda _e: self._update_range_preview())
 
-        self.range_preview_lbl = tk.Label(self.sec_time, text="0 gói COM trong khoảng này", font=(FONT_UI, 9), anchor="w", justify="left", wraplength=px(346))
+        self.range_preview_lbl = tk.Label(self.sec_time, text="0 gói COM trong khoảng này", font=(FONT_UI, 8), anchor="w")
         self.range_preview_lbl.pack(fill="x", pady=(2, 5))
 
-        self.save_range_btn = tk.Button(self.sec_time, text="Lưu kết quả đo",
+        self.save_range_btn = tk.Button(self.sec_time, text="💾 LƯU KẾT QUẢ THEO MIỀN THỜI GIAN",
                                         command=self._save_custom_range, relief="flat", cursor="hand2", pady=7, font=(FONT_SEMI, 9))
         self.save_range_btn.pack(fill="x")
         self._time_rows = [live_row, q_row, t_row]
@@ -452,10 +456,10 @@ class ImageMapTab(tk.Frame):
 
         lh = tk.Frame(self.sec_list)
         lh.pack(fill="x", pady=(0, 4))
-        self.sec_list_title = tk.Label(lh, text="3. Điểm đo đã lưu", font=(FONT_SEMI, 11, "bold"))
+        self.sec_list_title = tk.Label(lh, text="3. ĐIỂM ĐO ĐÃ LƯU", font=(FONT_SEMI, 8))
         self.sec_list_title.pack(side="left")
         self.del_btn = tk.Button(lh, text="Xóa điểm", command=self._delete_selected_point,
-                                 relief="flat", cursor="hand2", padx=7, pady=2, font=(FONT_UI, 9))
+                                 relief="flat", cursor="hand2", padx=7, pady=2, font=(FONT_UI, 8))
         self.del_btn.pack(side="right")
         self._list_hdr = lh
 
@@ -463,9 +467,9 @@ class ImageMapTab(tk.Frame):
         tree_wrap.pack(fill="both", expand=True)
         cols = ("loc", "win", "rssi", "pdr", "n")
         self.pts_tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=6)
-        for c, h, w in [("loc", "Vị trí", 118), ("win", "Giờ đo", 92), ("rssi", "RSSI", 50), ("pdr", "Nhận %", 60), ("n", "Gói", 42)]:
+        for c, h, w in [("loc", "Vị trí", 112), ("win", "Miền TG", 84), ("rssi", "RSSI", 48), ("pdr", "PDR%", 42), ("n", "Gói", 32)]:
             self.pts_tree.heading(c, text=h)
-            self.pts_tree.column(c, width=px(w), anchor="center" if c != "loc" else "w")
+            self.pts_tree.column(c, width=w, anchor="center" if c != "loc" else "w")
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.pts_tree.yview)
         self.pts_tree.configure(yscrollcommand=sb.set)
         self.pts_tree.pack(side="left", fill="both", expand=True)
@@ -474,20 +478,14 @@ class ImageMapTab(tk.Frame):
         self.pts_tree.bind("<Delete>", lambda _e: self._delete_selected_point())
 
         self.detail_lbl = tk.Label(
-            self.sec_list, text="Chọn một điểm đã lưu để xem kết quả chi tiết.",
-            font=(FONT_UI, 9), justify="left", anchor="nw", wraplength=px(346), pady=5, height=5,
+            self.sec_list, text="Chọn 1 điểm đã lưu để xem thông số RF & kết quả chi tiết.",
+            font=(FONT_UI, 8), justify="left", anchor="nw", wraplength=318, pady=5, height=5,
         )
         self.detail_lbl.pack(fill="x", pady=(4, 0))
         self._refresh_sheet_combo()
         self._refresh_saved_tree()
 
     # ------------------------------------------------------------------ Theme
-    def _tk_controls(self, w: tk.Misc) -> List[Any]:
-        out: List[Any] = [w] if w.winfo_class() in ("Button", "Entry") else []
-        for ch in w.winfo_children():
-            out += self._tk_controls(ch)
-        return out
-
     def apply_theme(self, T: Dict[str, str]) -> None:
         self.T = T
         self.configure(bg=T["bg"])
@@ -498,20 +496,15 @@ class ImageMapTab(tk.Frame):
         self.hdr_title.configure(bg=T["panel"], fg=T["fg"])
         self.sheet_lbl.configure(bg=T["panel"], fg=T["muted"])
         self.hdr_hint.configure(bg=T["panel"], fg=T["muted"])
-        self.new_sheet_btn.configure(bg=T["btn_bg"], fg=T["btn_fg"])
+        self.back_btn.configure(bg=T["info"], fg="#ffffff")
+        self.new_sheet_btn.configure(bg=T["accent"], fg="#ffffff")
         self.del_sheet_btn.configure(bg=T["btn_bg"], fg=T["btn_fg"])
-        self.export_btn.configure(bg=T["btn_bg"], fg=T["btn_fg"])
+        self.export_btn.configure(bg=T["up"], fg="#ffffff")
         self.zoom_box.configure(bg=T["panel"], highlightbackground=T["border"])
         for zb in (self.z_in_btn, self.z_out_btn, self.z_rst_btn):
             zb.configure(bg=T["panel2"], fg=T["fg"])
         self.zoom_lbl.configure(bg=T["panel2"], fg=T["fg"])
         self.right.configure(bg=T["panel"], highlightbackground=T["border"])
-        for w in self._tk_controls(self):  # bo vien trang mac dinh cua tk
-            w.configure(highlightthickness=1 if isinstance(w, tk.Entry) else 0, bd=0, relief="flat")
-            if isinstance(w, tk.Entry):
-                w.configure(highlightbackground=T["border"], highlightcolor=T["info"])
-            else:
-                w.configure(activebackground=T["btn_hi"], activeforeground=T["fg"])
         is_dark = T.get("bg", "").lower().startswith("#0") or T.get("bg", "").lower().startswith("#1")
         if hasattr(self, "pts_tree"):
             if is_dark:
@@ -524,23 +517,23 @@ class ImageMapTab(tk.Frame):
                 self.pts_tree.tag_configure("grade_off",  background="#fee2e2", foreground="#991b1b")
 
         for sec in (self.sec_loc, self.sec_time, self.sec_list):
-            sec.configure(bg=T["panel"], highlightbackground=T["border"])
+            sec.configure(bg=T["panel2"], highlightbackground=T["border"])
         for row in (*self._sec1_rows, *self._time_rows, self._list_hdr):
-            row.configure(bg=T["panel"])
+            row.configure(bg=T["panel2"])
         for lbl, fg in [
-            (self.sec1_title, T["fg"]), (self.sec2_title, T["fg"]), (self.sec_list_title, T["fg"]),
+            (self.sec1_title, T["info"]), (self.sec2_title, T["info"]), (self.sec_list_title, T["info"]),
             (self.loc_lbl1, T["muted"]), (self.loc_lbl2, T["muted"]), (self.coord_lbl, T["muted"]),
             (self.live_lbl, T["muted"]), (self.q_lbl, T["muted"]), (self.tf_lbl, T["muted"]),
-            (self.tt_lbl, T["muted"]), (self.range_preview_lbl, T["muted"]), (self.detail_lbl, T["fg"]),
+            (self.tt_lbl, T["muted"]), (self.range_preview_lbl, T["warn"]), (self.detail_lbl, T["fg"]),
         ]:
-            lbl.configure(bg=T["panel"], fg=fg)
+            lbl.configure(bg=T["panel2"], fg=fg)
         for ent in (self.loc_name_entry, self.loc_note_entry, self.live_entry, self.t_start_entry, self.t_end_entry):
             ent.configure(bg=T["entry_bg"], fg=T["entry_fg"], insertbackground=T["entry_fg"])
-        self.set_rx_btn.configure(bg=T["btn_bg"], fg=T["btn_fg"])
+        self.set_rx_btn.configure(bg=T["tab_rx"], fg="#ffffff")
         self.clr_rx_btn.configure(bg=T["btn_bg"], fg=T["btn_fg"])
-        self.live_btn.configure(bg=T["btn_bg"], fg=T["btn_fg"])
-        self.save_range_btn.configure(bg=T["accent"], fg="#ffffff", activebackground=T["accent_hi"], activeforeground="#ffffff")
-        self.del_btn.configure(bg=T["btn_bg"], fg=T["down"])
+        self.live_btn.configure(bg=T["tab_tx"], fg="#ffffff")
+        self.save_range_btn.configure(bg=T["up"], fg="#ffffff")
+        self.del_btn.configure(bg=T["down"], fg="#ffffff")
         for b in self._q_btns:
             b.configure(bg=T["btn_bg"], fg=T["btn_fg"])
 
@@ -697,7 +690,7 @@ class ImageMapTab(tk.Frame):
                 sx, sy = self._uv_to_screen(*self.selected_uv)
                 c.create_line(rx_x, rx_y, sx, sy, fill="#f59e0b", dash=(4, 4), width=2, tags="ov")
             c.create_rectangle(rx_x - 8, rx_y - 8, rx_x + 8, rx_y + 8, fill="#2563eb", outline="#ffffff", width=2, tags="ov")
-            c.create_text(rx_x, rx_y - 16, text="RX (Gốc)", fill="#1d4ed8", font=(FONT_SEMI, 9), tags="ov")
+            c.create_text(rx_x, rx_y - 16, text="RX (Gốc)", fill="#1d4ed8", font=(FONT_SEMI, 8), tags="ov")
 
         # Danh so thu tu theo dung mien thoi gian (cu -> moi: #1 .. #N) de khop 1:1 voi bao cao Word
         chron_pts = sorted(self.saved_points, key=lambda p: (str(p.get("saved_at", "")), str(p.get("id", ""))))
@@ -730,7 +723,7 @@ class ImageMapTab(tk.Frame):
             bx1 = max(4, min(cw - box_w - 4, px - box_w / 2))
             bx2 = bx1 + box_w
             c.create_rectangle(bx1, by1, bx2, by2, fill="#0f172a", outline="#a855f7" if is_sel else col, width=1.6, tags="ov")
-            c.create_text((bx1 + bx2) / 2, by1 + 8, text=nm_txt, fill="#f8fafc", font=(FONT_SEMI, 9), tags="ov")
+            c.create_text((bx1 + bx2) / 2, by1 + 8, text=nm_txt, fill="#f8fafc", font=(FONT_SEMI, 7), tags="ov")
             c.create_text((bx1 + bx2) / 2, by1 + 20, text=badge_txt, fill=col, font=(FONT_MONO, 7, "bold"), tags="ov")
             self._marker_hits.append((px, py, pt["id"]))
             if is_sel:
@@ -813,7 +806,7 @@ class ImageMapTab(tk.Frame):
         if cnt > 0:
             self.range_preview_lbl.configure(text=f"{cnt} gói COM trong khoảng này")
         else:
-            self.range_preview_lbl.configure(text="Chưa có gói nào trong khoảng này. Nếu lưu, điểm chỉ kèm cấu hình hiện tại.")
+            self.range_preview_lbl.configure(text="0 gói COM trong khoảng này (sẽ lưu snapshot RF hiện tại)")
 
     def _toggle_live_capture(self) -> None:
         if self._live_timer_id:
