@@ -18,6 +18,8 @@
 
 static Sx1278SoftSpi lora(PIN_LORA_SCK, PIN_LORA_MISO, PIN_LORA_MOSI, PIN_LORA_NSS, PIN_LORA_RST);
 static bool     loraReady = false;
+static volatile bool loraTxActive = false;     // Dang phat PA LoRa -> tam blank QRS/SQI tranh nhieu RF & sut ap nguon
+static uint32_t      loraTxBlankUntilMs = 0;   // Bo qua them 60 ms sau khi tat PA de 3.3V on dinh lai
 static bool     autoLeadOff = true;           // Mac dinh ON: doc chan LO-/LO+ that (PC0/PC14)
 static uint8_t  curStatus   = STATUS_UNKNOWN; // PatientStatus: chi len ALIVE sau khi xac nhan du nhip that
 static uint8_t  resetCause  = RST_UNKNOWN;
@@ -166,6 +168,9 @@ static bool initEcgTimerAdcDma500Hz() {
 
 static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) {
   uint32_t now = millis();
+  // TX-Blanking: bo qua SQI bao hoa & do dinh QRS dung luc Ra-02 dang phat (+60 ms sau PA)
+  bool rfBlank = loraTxActive || (loraTxBlankUntilMs > 0 && now < loraTxBlankUntilMs);
+
   // BUOC 2 (SQI): Kiem tra bao hoa ADC (bat buoc) truoc khi ket luan QRS!
   uint16_t satCnt = 0;
   for (uint16_t i = 0; i < count; i++) {
@@ -173,7 +178,7 @@ static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) 
     if (raw <= ADC_SAT_LOW || raw >= ADC_SAT_HIGH) satCnt++;
   }
   bool saturated = (satCnt * 10U > count); // > 10% mau cham rail 0V hoac 3.3V -> SIGNAL_INVALID
-  if (saturated) {
+  if (saturated && !rfBlank) {
     ecgSqiBadUntil = now + 1500UL;
   }
 
@@ -183,8 +188,8 @@ static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) 
     float afterNotch = 0.0f;
     (void)ecgPre.step(xMv, &afterNotch);
 
-    // Chi xac nhan QRS khi KHONG tuot dien cuc va KHONG bao hoa ADC
-    if (!loOff && !saturated && ecgQrs.step(afterNotch)) {
+    // Chi xac nhan QRS khi KHONG tuot dien cuc, KHONG bao hoa ADC va KHONG dang phat PA LoRa
+    if (!loOff && !saturated && !rfBlank && ecgQrs.step(afterNotch)) {
       float rr = ecgQrs.lastRR();
       if (rr >= 300.0f && rr <= 2000.0f) {
         // Kiem tra tinh hop ly chuoi RR: tranh dinh nhieu van dong nhay RR loan xa
@@ -839,18 +844,28 @@ static void handleCustomCfgLine(const char* line) {
   }
 }
 
+static bool txSendPacketBlanked(const uint8_t* data, uint8_t len, uint32_t timeoutMs) {
+  loraTxActive = true;
+  IWatchdog.reload();
+  bool ok = lora.sendPacket(data, len, timeoutMs, serviceStatusLed);
+  IWatchdog.reload();
+  loraTxActive = false;
+  loraTxBlankUntilMs = millis() + 60UL;
+  return ok;
+}
+
 static void sendPendingCfgOta() {
   if (!hasPendingCfg || !loraReady) return;
   Stm32CfgPkt cfgPkt;
   buildCfgPkt(pendingCfg, cfgPkt);
 
-  Serial.print("# [F412 TX] OTA CFG1 -> RX (con ");
-  Serial.print(pendingRetries);
-  Serial.println(" lan thu)");
+  if (usbTxOk()) {
+    Serial.print("# [F412 TX] OTA CFG1 -> RX (con ");
+    Serial.print(pendingRetries);
+    Serial.println(" lan thu)");
+  }
 
-  IWatchdog.reload();
-  lora.sendPacket((const uint8_t*)&cfgPkt, sizeof(cfgPkt), 6000, serviceStatusLed);
-  IWatchdog.reload();
+  txSendPacketBlanked((const uint8_t*)&cfgPkt, sizeof(cfgPkt), 6000);
 
   uint8_t ackBuf[32];
   uint8_t ackLen = 0;
@@ -952,9 +967,7 @@ static void sendPacket() {
       setEcgSensorPower(false);
     }
 
-    IWatchdog.reload();
-    bool txOk = lora.sendPacket((const uint8_t*)&sp, sizeof(sp), 6000, serviceStatusLed);
-    IWatchdog.reload();
+    bool txOk = txSendPacketBlanked((const uint8_t*)&sp, sizeof(sp), 6000);
     if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (8B):");
 
     toa = millis() - t0;
@@ -984,9 +997,7 @@ static void sendPacket() {
     pkt.rem_hours        = lastRemHours;
     pkt.crc16            = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
 
-    IWatchdog.reload();
-    bool txOk = lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
-    IWatchdog.reload();
+    bool txOk = txSendPacketBlanked((const uint8_t*)&pkt, sizeof(pkt), 8000);
     if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (32B):");
 
     toa = millis() - t0;
@@ -1018,9 +1029,7 @@ static void sendPacket() {
     pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;
     pkt.rem_hours        = lastRemHours;
     pkt.crc16            = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
-    IWatchdog.reload();
-    bool txOk = lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
-    IWatchdog.reload();
+    bool txOk = txSendPacketBlanked((const uint8_t*)&pkt, sizeof(pkt), 8000);
     if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (32B):");
     toa = millis() - t0;
   }
