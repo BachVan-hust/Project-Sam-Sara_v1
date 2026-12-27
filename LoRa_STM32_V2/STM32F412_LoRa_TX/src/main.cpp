@@ -799,11 +799,11 @@ static void sendPacket() {
       else if (curStatus == STATUS_LEAD_OFF) curStatus = STATUS_ALIVE;
     }
     sampleVbatMvIfConnected();
-    // Goi sieu gon 8 B (ALIVE / LEAD_OFF / NO_PULSE + bat_pct + CRC16) -> giam 50-85% ToA!
+    // Goi sieu gon 8 B (bits0..1=status, bits2..4=adr_st, bit7=adrEnabled) -> 0 ton them byte!
     Stm32StatusPkt sp = {};
     sp.magic   = LORA_STATUS_MAGIC;
     sp.seq     = (uint16_t)(seq++ & 0xFFFF);
-    sp.status  = curStatus;
+    sp.status  = (uint8_t)((curStatus & 0x03U) | (((uint8_t)adrEngine.state & 0x07U) << 2) | (adrEnabled ? 0x80U : 0x00U));
     sp.bat_pct = lastBatPct;
     sp.crc16   = stm32Crc16((const uint8_t*)&sp, sizeof(sp) - 2);
     // Tat ngay cam bien sau khi lay mau (chi giu bat neu khong o che do tiet kiem / 8B duty-cycle)
@@ -816,7 +816,7 @@ static void sendPacket() {
     IWatchdog.reload();
 
     toa = millis() - t0;
-    const char* sName = (sp.status == STATUS_ALIVE) ? "ALIVE" : (sp.status == STATUS_LEAD_OFF ? "LEAD_OFF" : "NO_PULSE");
+    const char* sName = (curStatus == STATUS_ALIVE) ? "ALIVE" : (curStatus == STATUS_LEAD_OFF ? "LEAD_OFF" : "NO_PULSE");
     Serial.print("# [F412 TX] seq="); Serial.print(sp.seq);
     Serial.print(" | M1 STS 8B="); Serial.print(sName);
     Serial.print(" | Bat="); Serial.print(sp.bat_pct);
@@ -828,7 +828,7 @@ static void sendPacket() {
     pkt.hdr.version      = LORA_STM32_VERSION;
     pkt.hdr.mode         = curMode;
     pkt.hdr.node_id      = LORA_NODE_ID;
-    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (((uint8_t)adrEngine.state & 0x07U) << 1) | (realLeadOff ? 0x00 : 0x01));
+    pkt.hdr.flags        = (uint8_t)((adrEnabled ? 0x40U : 0x00U) | (ecgCase << 4) | (((uint8_t)adrEngine.state & 0x07U) << 1) | (realLeadOff ? 0x00 : 0x01));
     pkt.hdr.seq          = seq++;
     pkt.hdr.tx_uptime_ms = t0;
     pkt.hr_bpm_x10       = realHrX10;
@@ -860,7 +860,7 @@ static void sendPacket() {
     pkt.hdr.version      = LORA_STM32_VERSION;
     pkt.hdr.mode         = MODE_FAST_TEST;
     pkt.hdr.node_id      = LORA_NODE_ID;
-    pkt.hdr.flags        = (uint8_t)((ecgCase << 4) | (((uint8_t)adrEngine.state & 0x07U) << 1) | (realLeadOff ? 0x00 : 0x01));
+    pkt.hdr.flags        = (uint8_t)((adrEnabled ? 0x40U : 0x00U) | (ecgCase << 4) | (((uint8_t)adrEngine.state & 0x07U) << 1) | (realLeadOff ? 0x00 : 0x01));
     pkt.hdr.seq          = seq++;
     pkt.hdr.tx_uptime_ms = t0;
     pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;

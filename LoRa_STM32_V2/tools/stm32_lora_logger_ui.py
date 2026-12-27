@@ -603,6 +603,8 @@ class LoraLoggerDesktopApp:
         self.tx_auto_bat_on = False
         self.tx_ecg_alert_on = False
         self.tx_adr_on = False
+        self.tx_adr_hw_confirmed: Optional[bool] = None  # Trang thai ADR THAT bao ve tu chip TX (adr_on)
+        self._last_adr_resync_t: float = 0.0
         self._adr_ewma_rssi: Optional[float] = None
         self._adr_ewma_snr: Optional[float] = None
         self._adr_win: deque = deque(maxlen=10)
@@ -2226,12 +2228,18 @@ class LoraLoggerDesktopApp:
             self.ecg_alert_btn.configure(text="ECG Alert: ON (e)", bg=T["down"], fg="#ffffff", activebackground=T["down"], activeforeground="#ffffff")
         else:
             self.ecg_alert_btn.configure(text="ECG Alert: OFF (e)", bg=T["btn_bg"], fg=T["muted"], activebackground=T["sel_bg"], activeforeground=T["fg"])
-        # Cap nhat 2 khung Adaptive Embedded & Energy-Aware
+        # Cap nhat 2 khung Adaptive Embedded & Energy-Aware (phan anh TRUNG THUC trang thai that tu TX!)
         if hasattr(self, "adr_toggle_btn"):
             if self.tx_adr_on:
-                self.adr_toggle_btn.configure(text="Auto ADR: ON (d)", bg=T["accent"], fg="#ffffff")
+                if self.tx_adr_hw_confirmed is True:
+                    self.adr_toggle_btn.configure(text="Auto ADR: ON ✓ (TX)", bg=T["accent"], fg="#ffffff")
+                else:
+                    self.adr_toggle_btn.configure(text="Auto ADR: ⏳ DONG BO", bg=T["warn"], fg="#ffffff")
             else:
-                self.adr_toggle_btn.configure(text="Auto ADR: OFF (d)", bg=T["btn_bg"], fg=T["muted"])
+                if self.tx_adr_hw_confirmed is True:
+                    self.adr_toggle_btn.configure(text="Auto ADR: ⏳ TAT TX", bg=T["warn"], fg="#ffffff")
+                else:
+                    self.adr_toggle_btn.configure(text="Auto ADR: OFF (d)", bg=T["btn_bg"], fg=T["muted"])
             stop_active = self.tx_stop_on or (self.tx_auto_bat_on and not self.tx_ecg_alert_on)
             self.stop_toggle_btn.configure(
                 text=f"STOP: {'ON' if stop_active else 'OFF'} (p)",
@@ -2890,6 +2898,26 @@ class LoraLoggerDesktopApp:
 
         if self.rec_active:
             self._write_rec_row("PKT", d)
+
+        # Closed-Loop ADR Reconciliation: doc trang thai ADR THAT tu chip TX (adr_on) tren MOI goi tin!
+        # Neu App dang bat ON nhung TX bao OFF (do TX vua reboot / mat goi OTA) -> tu dong gui lai CTRL OTA!
+        if not is_no_lora and d.get("adr_on") is not None:
+            hw_adr_on = bool(int(d.get("adr_on", 0)))
+            prev_hw = self.tx_adr_hw_confirmed
+            self.tx_adr_hw_confirmed = hw_adr_on
+            if hw_adr_on != self.tx_adr_on:
+                now_m = time.monotonic()
+                if now_m - self._last_adr_resync_t >= 10.0:
+                    self._last_adr_resync_t = now_m
+                    self._send_tx_ctrl_ota("d")
+                    want_s = "ON" if self.tx_adr_on else "OFF"
+                    got_s = "ON" if hw_adr_on else "OFF"
+                    self._append_log(
+                        "INFO",
+                        f"[{ts}] ↻ ADR LECH TRANG THAI (App={want_s}, TX={got_s}) -> Tu dong gui lai OTA CTRL de dong bo TX!",
+                    )
+            elif prev_hw is not hw_adr_on and hw_adr_on == self.tx_adr_on:
+                self._append_log("INFO", f"[{ts}] ✓ XAC NHAN PHAN CUNG TX: Auto ADR dang {'CHAY (ON)' if hw_adr_on else 'TAT (OFF)'}")
 
         # Cap nhat live the ADAPTIVE EMBEDDED SYSTEM (ADR) ngay ca khi chi cam 1 cap USB o RX!
         if not is_no_lora:

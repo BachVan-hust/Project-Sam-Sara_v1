@@ -400,17 +400,23 @@ static void handlePacket(int pktSize) {
         hasSeq = true;
         lastSeq = sp.seq;
         validRx++;
-        const char* sName = (sp.status == STATUS_ALIVE) ? "ALIVE"
-                          : (sp.status == STATUS_LEAD_OFF) ? "LEAD_OFF" : "NO_PULSE";
+        uint8_t stCode = sp.status & 0x03U;
+        uint8_t adrSt8 = (sp.status >> 2) & 0x07U;
+        uint8_t adrOn8 = (sp.status & 0x80U) ? 1U : 0U;
+        const char* sName = (stCode == STATUS_ALIVE) ? "ALIVE"
+                          : (stCode == STATUS_LEAD_OFF) ? "LEAD_OFF" : "NO_PULSE";
         Serial.print("# [F103 RX] STS 8B seq="); Serial.print(sp.seq);
         Serial.print(" | "); Serial.print(sName);
+        Serial.print(" | ADR="); Serial.print(adrOn8 ? "ON" : "OFF");
         Serial.print(" | Bat="); Serial.print(sp.bat_pct);
         Serial.print("% | RSSI="); Serial.print(rssi);
         Serial.print(" dBm | SNR="); Serial.println(snr, 1);
         Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(sp.seq);
         Serial.print(",\"mode\":"); Serial.print(curMode);
         Serial.print(",\"len\":8,\"status\":\""); Serial.print(sName);
-        Serial.print("\",\"tx_bat\":"); Serial.print(sp.bat_pct);
+        Serial.print("\",\"adr_st\":"); Serial.print(adrSt8);
+        Serial.print(",\"adr_on\":"); Serial.print(adrOn8);
+        Serial.print(",\"tx_bat\":"); Serial.print(sp.bat_pct);
         Serial.print(",\"rssi\":"); Serial.print(rssi);
         Serial.print(",\"snr\":"); Serial.print(snr, 1);
         Serial.print(",\"total\":"); Serial.print(totalRx);
@@ -543,6 +549,7 @@ static void handlePacket(int pktSize) {
 
   uint8_t ecgCase = (hdr.flags >> 4) & 0x03;
   uint8_t adrSt   = (hdr.flags >> 1) & 0x07;
+  uint8_t adrOn   = (hdr.flags & 0x40U) ? 1U : 0U;
   uint16_t hrX10 = 0, rrMs = 0, rmssdX10 = 0, sdnnX10 = 0, nWave = 0;
   uint16_t avgCurrMaX100 = 0, remHours = 0;
   const int16_t* wavePtr = nullptr;
@@ -584,6 +591,7 @@ static void handlePacket(int pktSize) {
   Serial.print(",\"mode\":"); Serial.print(hdr.mode);
   Serial.print(",\"case\":"); Serial.print(ecgCase);
   Serial.print(",\"adr_st\":"); Serial.print(adrSt);
+  Serial.print(",\"adr_on\":"); Serial.print(adrOn);
   Serial.print(",\"alg\":0,\"len\":"); Serial.print(idx);
   Serial.print(",\"dec_us\":0,\"rssi\":"); Serial.print(rssi);
   Serial.print(",\"snr\":"); Serial.print(snr, 1);
