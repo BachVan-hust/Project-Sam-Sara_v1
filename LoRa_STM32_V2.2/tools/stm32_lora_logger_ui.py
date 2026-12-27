@@ -193,7 +193,6 @@ METRIC_SPECS: List[Tuple[str, str, str, bool, str]] = [
     ("pc_bat",   "PIN PC",      "%",   True,  "{:.0f}"),
     ("rem_h",    "PIN LEGION5", "gio", True,  "{:.0f}"),
     ("m1_status","M1 STATUS",   "8B STS",True,  "{:.0f}"),
-    ("ecg_wave", "ECG WAVE",    "mV",  True,  "{:.0f}"),
 ]
 METRIC_MAP = {k: (k, t, u, hib, fmt) for (k, t, u, hib, fmt) in METRIC_SPECS}
 
@@ -709,13 +708,10 @@ class LoraLoggerDesktopApp:
         b_m1 = tk.Button(top, text="M1 MAX", command=lambda: self._select_preset(1),
                          relief="flat", cursor="hand2", padx=10, pady=5, font=(FONT_SEMI, 9))
         b_m1.pack(side="left", padx=(8, 2))
-        b_m2 = tk.Button(top, text="M2 ECG", command=lambda: self._select_preset(2),
-                         relief="flat", cursor="hand2", padx=10, pady=5, font=(FONT_SEMI, 9))
-        b_m2.pack(side="left", padx=2)
         b_m3 = tk.Button(top, text="M3 ULTRA", command=lambda: self._select_preset(3),
                          relief="flat", cursor="hand2", padx=10, pady=5, font=(FONT_SEMI, 9))
         b_m3.pack(side="left", fill="x", expand=False, padx=2)
-        self._preset_btns = {1: b_m1, 2: b_m2, 3: b_m3}
+        self._preset_btns = {1: b_m1, 3: b_m3}
 
         self.map_btn = tk.Button(top, text="🗺 Ban do", command=self._toggle_map_tab,
                                  relief="flat", cursor="hand2", padx=11, pady=5, font=(FONT_SEMI, 9))
@@ -873,7 +869,7 @@ class LoraLoggerDesktopApp:
         self.auto_lock_lbl.pack(fill="x", pady=(0, 2))
         self._form_combo(self.tx_pane, "TX Power (dBm) *", self.tx_pwr_var, [str(x) for x in range(2, 21)], 8)
         self._form_combo(self.tx_pane, "TX OCP (mA)", self.tx_ocp_var, ["100", "140", "180", "200", "240"], 8)
-        self._form_combo(self.tx_pane, "Loai goi tin *", self.tx_pkt_var, ["8B Status", "32B Vitals", "220B ECG"], 10)
+        self._form_combo(self.tx_pane, "Loai goi tin *", self.tx_pkt_var, ["8B Status", "32B Vitals"], 10)
         self._form_entry(self.tx_pane, "Period (ms) *", self.tx_per_var, 10)
         self._reg_lbl(tk.Label(
             self.tx_pane,
@@ -1903,9 +1899,6 @@ class LoraLoggerDesktopApp:
         key, title, unit, hib, fmt = METRIC_MAP[self.active_metric]
         if key == "m1_status":
             self._draw_m1_status_view(c, T, w, h, pad_l, pad_r, pad_t, pad_b, pw, ph)
-            return
-        if key == "ecg_wave":
-            self._draw_ecg_wave_view(c, T, w, h, pad_l, pad_r, pad_t, pad_b, pw, ph)
             return
         full_data = list(self.series[key])
         full_sids = list(self.point_sids[key])
@@ -3084,33 +3077,6 @@ class LoraLoggerDesktopApp:
             self.m1_history.append((ts, self.m1_status, self.m1_tx_bat, self.m1_rssi, self.m1_snr, self.m1_seq))
             code = 2.0 if st_m1 == "ALIVE" else (1.0 if st_m1 == "LEAD_OFF" else (0.5 if st_m1 == "UNKNOWN" else 0.0))
             self._push_metric("m1_status", code, ts, pkt_sid)
-        wave = d.get("wave")
-        if isinstance(wave, list) and len(wave) > 1:
-            now_t = time.monotonic()
-            if self._ecg_last_pkt_t > 0.0:
-                dt_pkt = now_t - self._ecg_last_pkt_t
-                if 0.4 <= dt_pkt <= 12.0:
-                    self._ecg_pkt_dt = 0.65 * self._ecg_pkt_dt + 0.35 * dt_pkt
-            self._ecg_last_pkt_t = now_t
-            self.last_wave = [float(x) for x in wave]
-            self.last_wave_case = d.get("ecg_case", "LIVE AD8232")
-            self.last_wave_hr = float(d.get("hr", 0.0) or 0.0)
-            self.last_wave_seq = int(d.get("seq", 0) or 0)
-            self.last_wave_ts = ts
-            self._push_metric("ecg_wave", self.last_wave_hr, ts, pkt_sid)
-            if len(self.ecg_ring) == 0:
-                half = len(self.last_wave) // 2
-                for v in self.last_wave[:half]:
-                    self.ecg_ring.append(v)
-                for v in self.last_wave[half:]:
-                    self.ecg_pending.append(v)
-            else:
-                for v in self.last_wave:
-                    self.ecg_pending.append(v)
-            while len(self.ecg_pending) > 220:
-                self.ecg_pending.popleft()
-            if not self._ecg_anim_id:
-                self._ecg_anim_id = self.root.after(50, self._tick_ecg_smooth)
         rem_h_raw = d.get("rem_h")
         rem_h_eff = None
         if rem_h_raw is not None:
