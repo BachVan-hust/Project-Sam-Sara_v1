@@ -1,5 +1,6 @@
 // =============================================================================
 //  lora_stm32_proto.h - Dinh dang goi tin LoRa 433 MHz dung chung F412 TX & F103 RX
+//  Thiet ke gon nhe cho STM32F103C8T6 (64 KB Flash / 20 KB RAM), co CRC16-CCITT.
 // =============================================================================
 #pragma once
 #include <stdint.h>
@@ -8,39 +9,41 @@
 #define LORA_STM32_MAGIC      0x3153524Cu  // "LRS1"
 #define LORA_STM32_VERSION    2           // V2.2: flags bit6-7 = PatientStatus, bit1-3 = ADR state (7=OFF), 8B bit7=ADR/bit3=BAT/bit2=STOP
 
+// Thong so RF chung cho Ai-Thinker Ra-02 (SX1278, 433 MHz) - MAX POWER / MAX RANGE
 #define LORA_FREQ_HZ          433000000L
 #define LORA_SYNC_WORD        0x34
 #define LORA_TX_POWER_DBM     20           // +20 dBm MAX (PA_BOOST + PA_DAC 0x87 + OCP 240 mA)
-#define LORA_PREAMBLE_LEN     12           // 12 ky tu preamble -> khoa tin hieu yeu tot hon
-#define LORA_OCP_MA           240          // Gioi han dong PA toi da cua SX1278
+#define LORA_PREAMBLE_LEN     12           // 12 ky tu preamble -> khoa tin hieu yeu (-15..-20 dB SNR) tot hon
+#define LORA_OCP_MA           240          // Gioi han dong PA toi da cua SX1278 (khong bop cong suat)
 
 enum Stm32LoraMode : uint8_t {
-  MODE_LONG_RANGE  = 1,  // MAX_RANGE : SF12, BW 125 kHz, CR 4/8, +20 dBm (32 B)
-  MODE_FAST_TEST   = 2,  // MAX_ECG   : SF10, BW 125 kHz, CR 4/8, +20 dBm (220 B ECG)
-  MODE_ULTRA_RANGE = 3,  // ULTRA_62K : SF12, BW 62.5 kHz, CR 4/8, +20 dBm (32 B)
+  MODE_LONG_RANGE  = 1,  // MAX_RANGE : SF12, BW 125 kHz, CR 4/8, +20 dBm (-137 dBm sens, 157 dB budget, 32 B)
+  MODE_FAST_TEST   = 2,  // MAX_ECG   : SF10, BW 125 kHz, CR 4/8, +20 dBm (-132 dBm sens, 152 dB budget, 220 B ECG)
+  MODE_ULTRA_RANGE = 3,  // ULTRA_62K : SF12, BW 62.5 kHz, CR 4/8, +20 dBm (-140 dBm sens, 160 dB budget, 32 B)
 };
 
-#define LORA_FAST_SAMPLES     96
+#define LORA_FAST_SAMPLES     96           // 96 mau int16 = 192 B -> tong goi Mode 2 = 220 B (giong goi ECG thuc te)
 
 // Thong so Pin laptop Lenovo Legion 5 (4-cell Li-Po 4S1P)
-//   - Ban 80 Wh (mac dinh): LEGION5_BAT_MWH = 80000UL (15.44 V, ~5182 mAh)
-//   - Ban 60 Wh           : doi thanh 60000UL         (15.36 V, ~3910 mAh)
+//   - Ban 80 Wh (mac dinh): LEGION5_BAT_ENERGY_MWH = 80000UL (15.44 V, ~5182 mAh)
+//   - Ban 60 Wh           : doi thanh 60000UL                (15.36 V, ~3910 mAh)
 #define LEGION5_BAT_WH        80
 #define LEGION5_BAT_MWH       80000UL
-#define LEGION5_SUPPLY_MV     5000UL
-#define LEGION5_EFF_PCT       85UL
+#define LEGION5_SUPPLY_MV     5000UL       // Cap nguon USB 5V / LDO -> 3.3V cho STM32
+#define LEGION5_EFF_PCT       85UL         // Hieu suat DC-DC tu pin laptop xuong 5V (%)
 
 #pragma pack(push, 1)
 struct Stm32LoraHeader {
-  uint32_t magic;
-  uint8_t  version;
-  uint8_t  mode;
+  uint32_t magic;         // LORA_STM32_MAGIC
+  uint8_t  version;       // LORA_STM32_VERSION
+  uint8_t  mode;          // Stm32LoraMode (1 hoac 2)
   uint8_t  node_id;
   uint8_t  flags;         // bit0 = HR_VALID, bit1-3 = ADR state, bit4-5 = ECG case, bit6-7 = PatientStatus
-  uint32_t seq;
-  uint32_t tx_uptime_ms;
+  uint32_t seq;           // So thu tu goi tang dan
+  uint32_t tx_uptime_ms;  // Thoi gian chay cua TX (ms)
 };
 
+// Mode 1: 16 + 14 + 2 = 32 byte
 struct Stm32LongRangePkt {
   Stm32LoraHeader hdr;
   uint16_t hr_bpm_x10;
@@ -48,11 +51,12 @@ struct Stm32LongRangePkt {
   uint16_t rmssd_x10;
   uint16_t sdnn_x10;
   uint16_t vbat_mv;
-  uint16_t avg_curr_ma_x100;  // Dong tieu thu TB tinh tren STM32 (0.01 mA)
+  uint16_t avg_curr_ma_x100;  // Dong tieu thu TB tinh tren STM32 (0.01 mA, vd 5420 = 54.20 mA)
   uint16_t rem_hours;         // Thoi gian su dung con lai tu pin Legion 5 (gio)
   uint16_t crc16;
 };
 
+// Mode 2: 16 + 10 + 192 + 2 = 220 byte
 struct Stm32FastTestPkt {
   Stm32LoraHeader hdr;
   uint16_t hr_bpm_x10;
@@ -114,6 +118,7 @@ struct Stm32AckPkt {
 #define CFG_CTRL_STOP     0x08U  // bit3: STOP Mode (RTC LSI)
 #define CFG_CTRL_AUTO_LO  0x10U  // bit4: Auto Lead-Off (PC0/PC14)
 #define CFG_CTRL_ONLY     0x20U  // bit5: chi doi co, TX giu nguyen thong so RF dang chay
+#define CFG_CTRL_SEC      0x40U  // bit6: 1 = bat bao mat AES-128-CCM, 0 = tat (Plaintext)
 #define CFG_CTRL_VALID    0x80U  // bit7: 1 = ap dung ctrl_flags nay tren TX
 
 struct Stm32CfgPkt {
@@ -135,7 +140,93 @@ struct Stm32CfgAckPkt {
   uint16_t cfg_crc16;
   uint16_t crc16;
 };
+
+// =============================================================================
+//  Goi tin bao mat AES-128-CCM (RFC 3610, N=13, M=4) — +0.0 ms tang ToA!
+// =============================================================================
+#define LORA_PKT_SEC_STATUS   0xA1U  // 9 B  (thay 8 B Plaintext)
+#define LORA_PKT_SEC_VITALS   0xA2U  // 33 B (thay 32 B Plaintext)
+#define LORA_PKT_SEC_ACK      0xA3U  // 8 B  (thay 8 B ACK)
+#define LORA_PKT_SEC_CFG      0xA4U  // 19 B (thay 17 B CFG)
+#define LORA_PKT_SEC_CFG_ACK  0xA5U  // 8 B  (thay 8 B CFG_ACK)
+#define LORA_SEC_VERSION      3U
+
+struct Stm32SecStatusPkt {
+  uint8_t  type;        // LORA_PKT_SEC_STATUS (0xA1) [AAD]
+  uint8_t  boot_id;     // Epoch khoi dong TX         [AAD]
+  uint16_t seq;         // So thu tu 16-bit           [AAD]
+  uint8_t  status_enc;  // 1 B status da ma hoa
+  uint8_t  tag[4];      // AES-128-CCM Auth Tag (32-bit)
+};
+
+struct Stm32SecLoraHeader {
+  uint8_t  type;          // LORA_PKT_SEC_VITALS (0xA2) [AAD]
+  uint8_t  version;       // LORA_SEC_VERSION (3)       [AAD]
+  uint8_t  boot_id;       // Epoch khoi dong TX         [AAD]
+  uint8_t  mode;          // Stm32LoraMode              [AAD]
+  uint8_t  node_id;       // Node ID                    [AAD]
+  uint8_t  rsv;           // 0                          [AAD]
+  uint32_t seq;           // So thu tu 32-bit           [AAD]
+  uint32_t tx_uptime_ms;  // Uptime TX (ms)             [AAD]
+};
+
+struct Stm32SecVitalsBody {
+  uint8_t  flags;         // bit0=HR_VALID, bit1-3=ADR, bit4-5=ECG_CASE, bit6-7=PatientStatus (MA HOA!)
+  uint16_t hr_bpm_x10;
+  uint16_t rr_ms;
+  uint16_t rmssd_x10;
+  uint16_t sdnn_x10;
+  uint16_t vbat_mv;
+  uint16_t avg_curr_ma_x100;
+  uint16_t rem_hours;
+};
+
+struct Stm32SecVitalsPkt {
+  Stm32SecLoraHeader hdr;   // 14 B AAD
+  Stm32SecVitalsBody body;  // 15 B ma hoa tai cho
+  uint8_t            tag[4];// 4 B Tag
+};
+
+struct Stm32SecAckPkt {
+  uint8_t  type;          // LORA_PKT_SEC_ACK (0xA3) [AAD]
+  uint8_t  boot_id;       // Echo boot_id TX         [AAD]
+  uint16_t seq;           // Echo seq 16-bit TX      [AAD]
+  uint8_t  tag[4];        // 4 B Tag (dir = RX->TX)
+};
+
+struct Stm32SecCfgBody {
+  uint8_t  sf;
+  uint8_t  cr_denom;
+  uint8_t  tx_power_dbm;
+  uint8_t  ocp_ma;
+  uint8_t  preamble_len;
+  uint8_t  pkt_type;
+  uint16_t bw_khz_x10;
+  uint16_t period_ms;
+  uint8_t  ctrl_flags;
+};
+
+struct Stm32SecCfgPkt {
+  uint8_t         type;      // LORA_PKT_SEC_CFG (0xA4) [AAD]
+  uint8_t         dir_epoch; // bit7=dir(0=TX->RX,1=RX->TX), bit0-6=epoch [AAD]
+  uint16_t        cfg_seq;   // Chong replay OTA                          [AAD]
+  Stm32SecCfgBody body;      // 11 B ma hoa tai cho
+  uint8_t         tag[4];    // 4 B Tag
+};
+
+struct Stm32SecCfgAckPkt {
+  uint8_t  type;          // LORA_PKT_SEC_CFG_ACK (0xA5) [AAD]
+  uint8_t  dir_epoch;     // bit7=dir nguoi gui ACK, bit0-6=epoch [AAD]
+  uint16_t cfg_seq;       // Echo cfg_seq                         [AAD]
+  uint8_t  tag[4];        // 4 B Tag
+};
 #pragma pack(pop)
+
+static_assert(sizeof(Stm32SecStatusPkt)  == 9,  "Stm32SecStatusPkt phai la 9 B");
+static_assert(sizeof(Stm32SecVitalsPkt)  == 33, "Stm32SecVitalsPkt phai la 33 B");
+static_assert(sizeof(Stm32SecAckPkt)     == 8,  "Stm32SecAckPkt phai la 8 B");
+static_assert(sizeof(Stm32SecCfgPkt)     == 19, "Stm32SecCfgPkt phai la 19 B");
+static_assert(sizeof(Stm32SecCfgAckPkt)  == 8,  "Stm32SecCfgAckPkt phai la 8 B");
 
 static_assert(sizeof(Stm32LoraHeader)   == 16, "Stm32LoraHeader phai la 16 B");
 static_assert(sizeof(Stm32LongRangePkt) == 32, "Stm32LongRangePkt phai la 32 B");

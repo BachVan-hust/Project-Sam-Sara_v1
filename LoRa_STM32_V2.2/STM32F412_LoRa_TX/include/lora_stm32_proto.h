@@ -118,6 +118,7 @@ struct Stm32AckPkt {
 #define CFG_CTRL_STOP     0x08U  // bit3: STOP Mode (RTC LSI)
 #define CFG_CTRL_AUTO_LO  0x10U  // bit4: Auto Lead-Off (PC0/PC14)
 #define CFG_CTRL_ONLY     0x20U  // bit5: chi doi co, TX giu nguyen thong so RF dang chay
+#define CFG_CTRL_SEC      0x40U  // bit6: 1 = bat bao mat AES-128-CCM, 0 = tat (Plaintext)
 #define CFG_CTRL_VALID    0x80U  // bit7: 1 = ap dung ctrl_flags nay tren TX
 
 struct Stm32CfgPkt {
@@ -139,7 +140,93 @@ struct Stm32CfgAckPkt {
   uint16_t cfg_crc16;
   uint16_t crc16;
 };
+
+// =============================================================================
+//  Goi tin bao mat AES-128-CCM (RFC 3610, N=13, M=4) — +0.0 ms tang ToA!
+// =============================================================================
+#define LORA_PKT_SEC_STATUS   0xA1U  // 9 B  (thay 8 B Plaintext)
+#define LORA_PKT_SEC_VITALS   0xA2U  // 33 B (thay 32 B Plaintext)
+#define LORA_PKT_SEC_ACK      0xA3U  // 8 B  (thay 8 B ACK)
+#define LORA_PKT_SEC_CFG      0xA4U  // 19 B (thay 17 B CFG)
+#define LORA_PKT_SEC_CFG_ACK  0xA5U  // 8 B  (thay 8 B CFG_ACK)
+#define LORA_SEC_VERSION      3U
+
+struct Stm32SecStatusPkt {
+  uint8_t  type;        // LORA_PKT_SEC_STATUS (0xA1) [AAD]
+  uint8_t  boot_id;     // Epoch khoi dong TX         [AAD]
+  uint16_t seq;         // So thu tu 16-bit           [AAD]
+  uint8_t  status_enc;  // 1 B status da ma hoa
+  uint8_t  tag[4];      // AES-128-CCM Auth Tag (32-bit)
+};
+
+struct Stm32SecLoraHeader {
+  uint8_t  type;          // LORA_PKT_SEC_VITALS (0xA2) [AAD]
+  uint8_t  version;       // LORA_SEC_VERSION (3)       [AAD]
+  uint8_t  boot_id;       // Epoch khoi dong TX         [AAD]
+  uint8_t  mode;          // Stm32LoraMode              [AAD]
+  uint8_t  node_id;       // Node ID                    [AAD]
+  uint8_t  rsv;           // 0                          [AAD]
+  uint32_t seq;           // So thu tu 32-bit           [AAD]
+  uint32_t tx_uptime_ms;  // Uptime TX (ms)             [AAD]
+};
+
+struct Stm32SecVitalsBody {
+  uint8_t  flags;         // bit0=HR_VALID, bit1-3=ADR, bit4-5=ECG_CASE, bit6-7=PatientStatus (MA HOA!)
+  uint16_t hr_bpm_x10;
+  uint16_t rr_ms;
+  uint16_t rmssd_x10;
+  uint16_t sdnn_x10;
+  uint16_t vbat_mv;
+  uint16_t avg_curr_ma_x100;
+  uint16_t rem_hours;
+};
+
+struct Stm32SecVitalsPkt {
+  Stm32SecLoraHeader hdr;   // 14 B AAD
+  Stm32SecVitalsBody body;  // 15 B ma hoa tai cho
+  uint8_t            tag[4];// 4 B Tag
+};
+
+struct Stm32SecAckPkt {
+  uint8_t  type;          // LORA_PKT_SEC_ACK (0xA3) [AAD]
+  uint8_t  boot_id;       // Echo boot_id TX         [AAD]
+  uint16_t seq;           // Echo seq 16-bit TX      [AAD]
+  uint8_t  tag[4];        // 4 B Tag (dir = RX->TX)
+};
+
+struct Stm32SecCfgBody {
+  uint8_t  sf;
+  uint8_t  cr_denom;
+  uint8_t  tx_power_dbm;
+  uint8_t  ocp_ma;
+  uint8_t  preamble_len;
+  uint8_t  pkt_type;
+  uint16_t bw_khz_x10;
+  uint16_t period_ms;
+  uint8_t  ctrl_flags;
+};
+
+struct Stm32SecCfgPkt {
+  uint8_t         type;      // LORA_PKT_SEC_CFG (0xA4) [AAD]
+  uint8_t         dir_epoch; // bit7=dir(0=TX->RX,1=RX->TX), bit0-6=epoch [AAD]
+  uint16_t        cfg_seq;   // Chong replay OTA                          [AAD]
+  Stm32SecCfgBody body;      // 11 B ma hoa tai cho
+  uint8_t         tag[4];    // 4 B Tag
+};
+
+struct Stm32SecCfgAckPkt {
+  uint8_t  type;          // LORA_PKT_SEC_CFG_ACK (0xA5) [AAD]
+  uint8_t  dir_epoch;     // bit7=dir nguoi gui ACK, bit0-6=epoch [AAD]
+  uint16_t cfg_seq;       // Echo cfg_seq                         [AAD]
+  uint8_t  tag[4];        // 4 B Tag
+};
 #pragma pack(pop)
+
+static_assert(sizeof(Stm32SecStatusPkt)  == 9,  "Stm32SecStatusPkt phai la 9 B");
+static_assert(sizeof(Stm32SecVitalsPkt)  == 33, "Stm32SecVitalsPkt phai la 33 B");
+static_assert(sizeof(Stm32SecAckPkt)     == 8,  "Stm32SecAckPkt phai la 8 B");
+static_assert(sizeof(Stm32SecCfgPkt)     == 19, "Stm32SecCfgPkt phai la 19 B");
+static_assert(sizeof(Stm32SecCfgAckPkt)  == 8,  "Stm32SecCfgAckPkt phai la 8 B");
 
 static_assert(sizeof(Stm32LoraHeader)   == 16, "Stm32LoraHeader phai la 16 B");
 static_assert(sizeof(Stm32LongRangePkt) == 32, "Stm32LongRangePkt phai la 32 B");

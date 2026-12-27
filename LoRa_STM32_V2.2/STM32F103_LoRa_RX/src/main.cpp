@@ -11,6 +11,10 @@
 #include <IWatchdog.h>
 #include "pins_f103.h"
 #include "lora_stm32_proto.h"
+#include "lora_aes_ccm.h"
+#ifndef LORA_NODE_ID
+#define LORA_NODE_ID 1
+#endif
 #if TFT_ENABLE
 #include "st7789_stm32.h"
 
@@ -60,6 +64,86 @@ static RxRfConfig rxPendingCfg = rxActiveCfg;
 static bool       rxHasPendingCfg = false;
 static uint8_t    rxPendingRetries = 0;
 static bool       rxInitDone = false;
+
+// Chi ghi USB-CDC khi PC dang mo cong COM (DTR=1) va hang doi TX con cho trong -> KHONG bao gio treo USB!
+static inline bool usbTxOk() {
+#if defined(USBCON)
+  return Serial.dtr() && (Serial.availableForWrite() > 0);
+#else
+  return true;
+#endif
+}
+
+// Lop bao mat AES-128-CCM (bat/tat that qua OTA CTRL bit6 = CFG_CTRL_SEC)
+static bool                     rxSecEnabled = false;
+static lora_sec::Aes128Ctx      secCtx;
+static lora_sec::ReplayWindow16 txDataReplay;
+static lora_sec::ReplayWindow16 txCfgReplay;
+static uint8_t                  rxCfgEpoch = 1;
+static uint16_t                 rxCfgSeq   = 1;
+static uint32_t                 authFail   = 0;
+static uint32_t                 replayDrop = 0;
+
+static void buildRxSecCfgPkt(const RxRfConfig& c, Stm32SecCfgPkt& p) {
+  memset(&p, 0, sizeof(p));
+  p.type              = LORA_PKT_SEC_CFG;
+  p.dir_epoch         = (uint8_t)(0x80U | (rxCfgEpoch & 0x7FU)); // bit7 = 1 (RX -> TX)
+  p.cfg_seq           = rxCfgSeq++;
+  p.body.sf           = c.sf;
+  p.body.cr_denom     = c.crDenom;
+  p.body.tx_power_dbm = (uint8_t)c.txPowerDbm;
+  p.body.ocp_ma       = c.ocpMa;
+  p.body.preamble_len = (uint8_t)c.preambleLen;
+  p.body.pkt_type     = c.pktType;
+  p.body.bw_khz_x10   = (uint16_t)(c.bwHz / 100UL);
+  p.body.period_ms    = (uint16_t)c.periodMs;
+  p.body.ctrl_flags   = c.ctrlFlags;
+  uint8_t nonce[LORA_CCM_NONCE_LEN];
+  lora_sec::buildNonce13(nonce, LORA_DIR_RX_TO_TX, LORA_PKT_SEC_CFG, LORA_NODE_ID, p.dir_epoch, p.cfg_seq);
+  lora_sec::ccmEncrypt(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                       (const uint8_t*)&p, 4,
+                       (const uint8_t*)&p.body, (uint8_t*)&p.body, sizeof(p.body),
+                       p.tag, LORA_CCM_TAG_LEN);
+}
+
+static bool parseRxSecCfgPkt(const uint8_t* buf, int len, RxRfConfig& out, uint8_t& outDirEpoch, uint16_t& outCfgSeq) {
+  if (len != (int)sizeof(Stm32SecCfgPkt) || buf[0] != LORA_PKT_SEC_CFG) return false;
+  Stm32SecCfgPkt p;
+  memcpy(&p, buf, sizeof(p));
+  if ((p.dir_epoch & 0x80U) != 0) return false; // Phai la chieu TX -> RX
+  uint8_t txEpoch = (uint8_t)(p.dir_epoch & 0x7FU);
+  if (!txCfgReplay.isFresh(txEpoch, p.cfg_seq)) {
+    replayDrop++;
+    if (usbTxOk()) Serial.println("# [F103 SEC] CHAN REPLAY CFG tu TX!");
+    return false;
+  }
+  uint8_t nonce[LORA_CCM_NONCE_LEN];
+  lora_sec::buildNonce13(nonce, LORA_DIR_TX_TO_RX, LORA_PKT_SEC_CFG, LORA_NODE_ID, p.dir_epoch, p.cfg_seq);
+  if (!lora_sec::ccmDecryptVerify(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                                  (const uint8_t*)&p, 4,
+                                  (const uint8_t*)&p.body, (uint8_t*)&p.body, sizeof(p.body),
+                                  p.tag, LORA_CCM_TAG_LEN)) {
+    authFail++;
+    if (usbTxOk()) Serial.println("# [F103 SEC] SAI TAG AES-CCM CFG tu TX!");
+    return false;
+  }
+  txCfgReplay.commit(txEpoch, p.cfg_seq);
+  outDirEpoch     = p.dir_epoch;
+  outCfgSeq       = p.cfg_seq;
+  out.sf          = (p.body.sf < 7) ? 7 : (p.body.sf > 12 ? 12 : p.body.sf);
+  out.crDenom     = (p.body.cr_denom < 5) ? 5 : (p.body.cr_denom > 8 ? 8 : p.body.cr_denom);
+  out.txPowerDbm  = (int8_t)((p.body.tx_power_dbm < 2) ? 2 : (p.body.tx_power_dbm > 20 ? 20 : p.body.tx_power_dbm));
+  out.ocpMa       = (p.body.ocp_ma < 45) ? 45 : (p.body.ocp_ma > 240 ? 240 : p.body.ocp_ma);
+  out.preambleLen = (p.body.preamble_len < 6) ? 6 : (p.body.preamble_len > 20 ? 20 : p.body.preamble_len);
+  out.pktType     = (p.body.pkt_type == 1) ? 1 : 3;
+  out.bwHz        = (uint32_t)p.body.bw_khz_x10 * 100UL;
+  if (out.bwHz <= 62500) out.bwHz = 62500;
+  else if (out.bwHz <= 125000) out.bwHz = 125000;
+  else if (out.bwHz <= 250000) out.bwHz = 250000;
+  else out.bwHz = 500000;
+  out.periodMs    = (p.body.period_ms < 400) ? 400UL : (p.body.period_ms > 30000 ? 30000UL : (uint32_t)p.body.period_ms);
+  return true;
+}
 
 static void buildRxCfgPkt(const RxRfConfig& c, Stm32CfgPkt& p) {
   p.magic        = LORA_CFG_MAGIC;
@@ -116,15 +200,6 @@ static bool     hasSeq   = false;
 static uint32_t ledPulseUntil = 0;
 static uint32_t lastRxOkMs    = 0;
 static uint32_t lastIdleBlink = 0;
-
-// Chi ghi USB-CDC khi PC dang mo cong COM (DTR=1) va hang doi TX con cho trong -> KHONG bao gio treo USB!
-static inline bool usbTxOk() {
-#if defined(USBCON)
-  return Serial.dtr() && (Serial.availableForWrite() > 0);
-#else
-  return true;
-#endif
-}
 
 // Blue Pill PC13 thuong la active-LOW; board co LED PB2 thuong la active-HIGH
 #if (PIN_STATUS_LED == PB2)
@@ -288,7 +363,8 @@ static void emitRxOtaJson(const char* state, const RxRfConfig& cfg) {
   Serial.print(",\"pre\":"); Serial.print(c.preambleLen);
   Serial.print(",\"per\":"); Serial.print(c.periodMs);
   Serial.print(",\"pkt\":"); Serial.print(c.pktType);
-  if (cfg.ctrlFlags & CFG_CTRL_VALID) { Serial.print(",\"ctrl\":"); Serial.print(cfg.ctrlFlags & 0x1F); }
+  if (cfg.ctrlFlags & CFG_CTRL_VALID) { Serial.print(",\"ctrl\":"); Serial.print(cfg.ctrlFlags & 0x5F); }
+  Serial.print(",\"sec_on\":"); Serial.print(rxSecEnabled ? "true" : "false");
   Serial.println("}");
 #else
   (void)state; (void)cfg;
@@ -385,7 +461,7 @@ static void handleCustomCfgLine(const char* line) {
     // Neu dang cho mot lenh doi RF thi gop vao lenh do.
     bool ctrlOnly = !rxHasPendingCfg || (rxPendingCfg.ctrlFlags & CFG_CTRL_ONLY);
     RxRfConfig next = ctrlOnly ? rxActiveCfg : rxPendingCfg;
-    next.ctrlFlags = (uint8_t)((ctrlVal & 0x1F) | CFG_CTRL_VALID | (ctrlOnly ? CFG_CTRL_ONLY : 0U));
+    next.ctrlFlags = (uint8_t)((ctrlVal & 0x5F) | CFG_CTRL_VALID | (ctrlOnly ? CFG_CTRL_ONLY : 0U));
     queueRxNewCfg(next, "OTA CTRL FLAGS:");
     return;
   }
@@ -410,7 +486,7 @@ static void handleCustomCfgLine(const char* line) {
     if (per < 400) per = 400;
     if (per > 30000) per = 30000;
     pkt = (pkt == 1) ? 1 : 3; // Chi dung 8B Status (3) hoac 32B Vitals (1)
-    uint8_t cf = (nParsed >= 9) ? (uint8_t)((cflags & 0x1F) | CFG_CTRL_VALID) : 0;
+    uint8_t cf = (nParsed >= 9) ? (uint8_t)((cflags & 0x5F) | CFG_CTRL_VALID) : 0;
 
     RxRfConfig next = {(uint8_t)sf, (uint32_t)bw, (uint8_t)cr, (int8_t)pwr,
                        (uint8_t)ocp, (uint16_t)pre, (uint32_t)per, (uint8_t)pkt, cf};
@@ -431,6 +507,120 @@ static const char* statusName(uint8_t st) {
   return n[st & 0x03];
 }
 
+static void emitSecErrJson(const char* errCode, uint32_t seq, int len, int rssi, float snr) {
+  if (!usbTxOk()) return;
+  Serial.print("@LORA {\"ok\":false,\"err\":\""); Serial.print(errCode);
+  Serial.print("\",\"seq\":"); Serial.print(seq);
+  Serial.print(",\"mode\":"); Serial.print(curMode);
+  Serial.print(",\"sec_on\":"); Serial.print(rxSecEnabled ? "true" : "false");
+  Serial.print(",\"alg\":"); Serial.print(rxSecEnabled ? LORA_SEC_ALG_ID : 0);
+  Serial.print(",\"len\":"); Serial.print(len);
+  Serial.print(",\"rssi\":"); Serial.print(rssi);
+  Serial.print(",\"snr\":"); Serial.print(snr, 1);
+  Serial.print(",\"total\":"); Serial.print(totalRx);
+  Serial.print(",\"valid\":"); Serial.print(validRx);
+  Serial.print(",\"lost\":"); Serial.print(lostPkts);
+  Serial.print(",\"rf_err\":"); Serial.print(crcErr);
+  Serial.print(",\"auth_fail\":"); Serial.print(authFail);
+  Serial.print(",\"replay\":"); Serial.print(replayDrop);
+  Serial.println("}");
+}
+
+static void sendAckOrPendingCfg(bool useSec, uint8_t txBootId, uint32_t txSeq) {
+  if (rxHasPendingCfg) {
+    bool acked = false;
+    uint16_t waitMs = calcRxCfgAckWaitMs(rxActiveCfg);
+    if (useSec) {
+      Stm32SecCfgPkt cfgPkt;
+      buildRxSecCfgPkt(rxPendingCfg, cfgPkt);
+      delay(5);
+      rxSendLoRaSafe((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
+      uint32_t w0 = millis();
+      while (millis() - w0 < waitMs) {
+        IWatchdog.reload();
+        int ps = LoRa.parsePacket();
+        if (ps == (int)sizeof(Stm32SecCfgAckPkt)) {
+          uint8_t ab[8];
+          int ai = 0;
+          while (LoRa.available() && ai < 8) ab[ai++] = (uint8_t)LoRa.read();
+          Stm32SecCfgAckPkt cack;
+          memcpy(&cack, ab, sizeof(cack));
+          if (cack.type == LORA_PKT_SEC_CFG_ACK && (cack.dir_epoch & 0x80U) == 0 &&
+              (cack.dir_epoch & 0x7FU) == (cfgPkt.dir_epoch & 0x7FU) && cack.cfg_seq == cfgPkt.cfg_seq) {
+            uint8_t nonce[LORA_CCM_NONCE_LEN];
+            lora_sec::buildNonce13(nonce, LORA_DIR_TX_TO_RX, LORA_PKT_SEC_CFG_ACK, LORA_NODE_ID, cack.dir_epoch, cack.cfg_seq);
+            if (lora_sec::ccmDecryptVerify(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                                           (const uint8_t*)&cack, 4, nullptr, nullptr, 0, cack.tag, LORA_CCM_TAG_LEN)) {
+              acked = true;
+              break;
+            }
+          }
+        }
+        delay(2);
+      }
+    } else {
+      Stm32CfgPkt cfgPkt;
+      buildRxCfgPkt(rxPendingCfg, cfgPkt);
+      delay(5);
+      rxSendLoRaSafe((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
+      uint32_t w0 = millis();
+      while (millis() - w0 < waitMs) {
+        IWatchdog.reload();
+        int ps = LoRa.parsePacket();
+        if (ps == (int)sizeof(Stm32CfgAckPkt)) {
+          uint8_t ab[8];
+          int ai = 0;
+          while (LoRa.available() && ai < 8) ab[ai++] = (uint8_t)LoRa.read();
+          Stm32CfgAckPkt cack;
+          memcpy(&cack, ab, sizeof(cack));
+          if (cack.magic == LORA_CFG_ACK_MAGIC && cack.cfg_crc16 == cfgPkt.crc16 &&
+              cack.crc16 == stm32Crc16((const uint8_t*)&cack, sizeof(cack) - 2)) {
+            acked = true;
+            break;
+          }
+        }
+        delay(2);
+      }
+    }
+    if (acked) {
+      rxHasPendingCfg = false;
+      if (rxPendingCfg.ctrlFlags & CFG_CTRL_VALID) {
+        bool newSec = (rxPendingCfg.ctrlFlags & CFG_CTRL_SEC) != 0;
+        if (newSec != rxSecEnabled) {
+          rxSecEnabled = newSec;
+          txDataReplay.reset();
+          if (usbTxOk()) { Serial.print("# [F103 SEC] DA DONG BO BAO MAT -> "); Serial.println(rxSecEnabled ? "AES-128-CCM ON" : "OFF (Plaintext)"); }
+        }
+      }
+      if (!(rxPendingCfg.ctrlFlags & CFG_CTRL_ONLY)) {
+        applyCustomRf(rxPendingCfg.sf, rxPendingCfg.bwHz, rxPendingCfg.crDenom, rxPendingCfg.txPowerDbm,
+                      rxPendingCfg.ocpMa, rxPendingCfg.preambleLen, rxPendingCfg.periodMs, rxPendingCfg.pktType,
+                      "OTA SYNC OK (TX da xac nhan):");
+      }
+      emitRxOtaJson("OK", rxPendingCfg);
+    } else if (--rxPendingRetries == 0) {
+      rxHasPendingCfg = false;
+      if (usbTxOk()) Serial.println("# [F103 RX] OTA that bai sau 3 lan thu -> Giu nguyen mode cu!");
+      emitRxOtaJson("FAIL", rxPendingCfg);
+    }
+  } else if (useSec) {
+    Stm32SecAckPkt ack = {};
+    ack.type    = LORA_PKT_SEC_ACK;
+    ack.boot_id = txBootId;
+    ack.seq     = (uint16_t)(txSeq & 0xFFFFU);
+    uint8_t nonce[LORA_CCM_NONCE_LEN];
+    lora_sec::buildNonce13(nonce, LORA_DIR_RX_TO_TX, LORA_PKT_SEC_ACK, LORA_NODE_ID, ack.boot_id, ack.seq);
+    lora_sec::ccmEncrypt(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                         (const uint8_t*)&ack, 4, nullptr, nullptr, 0, ack.tag, LORA_CCM_TAG_LEN);
+    delay(5);
+    rxSendLoRaSafe((const uint8_t*)&ack, sizeof(ack));
+  } else {
+    Stm32AckPkt ack = { LORA_ACK_MAGIC, txSeq };
+    delay(5);
+    rxSendLoRaSafe((const uint8_t*)&ack, sizeof(ack));
+  }
+}
+
 static void handlePacket(int pktSize) {
   if (pktSize <= 0 || pktSize > 255) return;
   uint8_t raw[256];
@@ -441,6 +631,182 @@ static void handlePacket(int pktSize) {
   int   rssi = LoRa.packetRssi();
   float snr  = LoRa.packetSnr();
   totalRx++;
+
+  // ================= NHANH 1: GOI BAO MAT AES-128-CCM =================
+  if (idx == (int)sizeof(Stm32SecStatusPkt) && raw[0] == LORA_PKT_SEC_STATUS) {
+    Stm32SecStatusPkt sp;
+    memcpy(&sp, raw, sizeof(sp));
+    if (!txDataReplay.isFresh(sp.boot_id, sp.seq)) {
+      replayDrop++;
+      if (usbTxOk()) { Serial.print("# [F103 SEC] REPLAY STS 9B seq="); Serial.println(sp.seq); }
+      emitSecErrJson("REPLAY", sp.seq, idx, rssi, snr);
+      return;
+    }
+    uint8_t decStatus = 0;
+    uint8_t nonce[LORA_CCM_NONCE_LEN];
+    uint32_t td0 = micros();
+    lora_sec::buildNonce13(nonce, LORA_DIR_TX_TO_RX, LORA_PKT_SEC_STATUS, LORA_NODE_ID, sp.boot_id, sp.seq);
+    bool ok = lora_sec::ccmDecryptVerify(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                                         (const uint8_t*)&sp, 4,
+                                         &sp.status_enc, &decStatus, 1,
+                                         sp.tag, LORA_CCM_TAG_LEN);
+    uint32_t decUs = micros() - td0;
+    if (!ok) {
+      authFail++;
+      if (usbTxOk()) { Serial.print("# [F103 SEC] AUTH_FAIL STS 9B seq="); Serial.println(sp.seq); }
+      emitSecErrJson("AUTH_FAIL", sp.seq, idx, rssi, snr);
+      return;
+    }
+    txDataReplay.commit(sp.boot_id, sp.seq);
+    rxSecEnabled = true; // Tu dong khoa sang che do bao mat khi nhan goi AES-CCM hop le!
+    trackSeq(sp.seq);
+    validRx++;
+    const char* sName = statusName(decStatus & 0x03U);
+    bool adrOn  = (decStatus & STS_FLAG_ADR) != 0;
+    bool batOn  = (decStatus & STS_FLAG_BAT) != 0;
+    bool stopOn = (decStatus & STS_FLAG_STOP) != 0;
+    if (usbTxOk()) {
+      Serial.print("# [F103 RX] STS 9B AES-OK seq="); Serial.print(sp.seq);
+      Serial.print(" | "); Serial.print(sName);
+      Serial.print(" | dec="); Serial.print(decUs); Serial.print("us");
+      Serial.print(" | RSSI="); Serial.print(rssi);
+      Serial.print(" dBm | SNR="); Serial.println(snr, 1);
+      Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(sp.seq);
+      Serial.print(",\"boot\":"); Serial.print(sp.boot_id);
+      Serial.print(",\"mode\":"); Serial.print(curMode);
+      Serial.print(",\"sec_on\":true,\"alg\":"); Serial.print(LORA_SEC_ALG_ID);
+      Serial.print(",\"dec_us\":"); Serial.print(decUs);
+      Serial.print(",\"len\":9,\"status\":\""); Serial.print(sName);
+      Serial.print("\",\"rst\":\""); Serial.print(resetCauseName(decStatus >> 4));
+      Serial.print("\",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
+      Serial.print(",\"bat_on\":"); Serial.print(batOn ? "true" : "false");
+      Serial.print(",\"stop_on\":"); Serial.print(stopOn ? "true" : "false");
+      Serial.print(",\"tx_bat\":null,\"rssi\":"); Serial.print(rssi);
+      Serial.print(",\"snr\":"); Serial.print(snr, 1);
+      Serial.print(",\"total\":"); Serial.print(totalRx);
+      Serial.print(",\"valid\":"); Serial.print(validRx);
+      Serial.print(",\"lost\":"); Serial.print(lostPkts);
+      Serial.print(",\"rf_err\":"); Serial.print(crcErr);
+      Serial.print(",\"auth_fail\":"); Serial.print(authFail);
+      Serial.print(",\"replay\":"); Serial.print(replayDrop);
+      Serial.println("}");
+    }
+    sendAckOrPendingCfg(true, sp.boot_id, sp.seq);
+    lastRxOkMs = millis();
+    return;
+  }
+
+  if (idx == (int)sizeof(Stm32SecCfgPkt) && raw[0] == LORA_PKT_SEC_CFG) {
+    RxRfConfig newCfg;
+    uint8_t txDirEpoch = 0;
+    uint16_t txCfgSeq = 0;
+    if (parseRxSecCfgPkt(raw, idx, newCfg, txDirEpoch, txCfgSeq)) {
+      rxSecEnabled = true;
+      Stm32SecCfgAckPkt cack = {};
+      cack.type      = LORA_PKT_SEC_CFG_ACK;
+      cack.dir_epoch = (uint8_t)(0x80U | (txDirEpoch & 0x7FU));
+      cack.cfg_seq   = txCfgSeq;
+      uint8_t nonce[LORA_CCM_NONCE_LEN];
+      lora_sec::buildNonce13(nonce, LORA_DIR_RX_TO_TX, LORA_PKT_SEC_CFG_ACK, LORA_NODE_ID, cack.dir_epoch, cack.cfg_seq);
+      lora_sec::ccmEncrypt(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                           (const uint8_t*)&cack, 4, nullptr, nullptr, 0, cack.tag, LORA_CCM_TAG_LEN);
+      delay(5);
+      rxSendLoRaSafe((const uint8_t*)&cack, sizeof(cack));
+      delay(40);
+      applyCustomRf(newCfg.sf, newCfg.bwHz, newCfg.crDenom, newCfg.txPowerDbm,
+                    newCfg.ocpMa, newCfg.preambleLen, newCfg.periodMs, newCfg.pktType,
+                    "OTA CAP NHAT TU TX (AES-OK):");
+      emitRxOtaJson("TX_AUTO", rxActiveCfg);
+      lastRxOkMs = millis();
+    }
+    return;
+  }
+
+  if (idx == (int)sizeof(Stm32SecVitalsPkt) && raw[0] == LORA_PKT_SEC_VITALS) {
+    Stm32SecVitalsPkt pkt;
+    memcpy(&pkt, raw, sizeof(pkt));
+    if (pkt.hdr.version != LORA_SEC_VERSION) return;
+    uint16_t seq16 = (uint16_t)(pkt.hdr.seq & 0xFFFFU);
+    if (!txDataReplay.isFresh(pkt.hdr.boot_id, seq16)) {
+      replayDrop++;
+      if (usbTxOk()) { Serial.print("# [F103 SEC] REPLAY 33B seq="); Serial.println(pkt.hdr.seq); }
+      emitSecErrJson("REPLAY", pkt.hdr.seq, idx, rssi, snr);
+      return;
+    }
+    uint8_t nonce[LORA_CCM_NONCE_LEN];
+    uint32_t td0 = micros();
+    lora_sec::buildNonce13(nonce, LORA_DIR_TX_TO_RX, LORA_PKT_SEC_VITALS, pkt.hdr.node_id, pkt.hdr.boot_id, pkt.hdr.seq);
+    bool decOk = lora_sec::ccmDecryptVerify(secCtx, nonce, LORA_CCM_NONCE_LEN,
+                                            (const uint8_t*)&pkt.hdr, sizeof(pkt.hdr),
+                                            (const uint8_t*)&pkt.body, (uint8_t*)&pkt.body, sizeof(pkt.body),
+                                            pkt.tag, LORA_CCM_TAG_LEN);
+    uint32_t decUs = micros() - td0;
+    if (!decOk) {
+      authFail++;
+      if (usbTxOk()) { Serial.print("# [F103 SEC] AUTH_FAIL 33B seq="); Serial.println(pkt.hdr.seq); }
+      emitSecErrJson("AUTH_FAIL", pkt.hdr.seq, idx, rssi, snr);
+      return;
+    }
+    txDataReplay.commit(pkt.hdr.boot_id, seq16);
+    rxSecEnabled = true;
+    trackSeq(pkt.hdr.seq);
+    validRx++;
+    uint8_t ecgCase = (pkt.body.flags >> 4) & 0x03;
+    uint8_t adrSt   = (pkt.body.flags >> 1) & 0x07;
+    bool    adrOn   = (adrSt != ADR_STATE_OFF);
+    uint8_t patient = (pkt.body.flags >> 6) & 0x03;
+    float iAvgMa = pkt.body.avg_curr_ma_x100 / 100.0f;
+    float pBatMw = (iAvgMa * ((float)LEGION5_SUPPLY_MV / 1000.0f)) * (100.0f / (float)LEGION5_EFF_PCT);
+    if (usbTxOk()) {
+      Serial.print("# [F103 RX] OK 33B AES seq="); Serial.print(pkt.hdr.seq);
+      Serial.print(" | dec="); Serial.print(decUs); Serial.print("us | RSSI="); Serial.print(rssi);
+      Serial.print(" dBm | SNR="); Serial.println(snr, 1);
+      Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(pkt.hdr.seq);
+      Serial.print(",\"boot\":"); Serial.print(pkt.hdr.boot_id);
+      Serial.print(",\"node\":"); Serial.print(pkt.hdr.node_id);
+      Serial.print(",\"mode\":"); Serial.print(pkt.hdr.mode);
+      Serial.print(",\"status\":\""); Serial.print(statusName(patient)); Serial.print('"');
+      Serial.print(",\"case\":"); Serial.print(ecgCase);
+      Serial.print(",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
+      Serial.print(",\"adr_st\":"); Serial.print(adrSt);
+      Serial.print(",\"sec_on\":true,\"alg\":"); Serial.print(LORA_SEC_ALG_ID);
+      Serial.print(",\"len\":"); Serial.print(idx);
+      Serial.print(",\"dec_us\":"); Serial.print(decUs);
+      Serial.print(",\"rssi\":"); Serial.print(rssi);
+      Serial.print(",\"snr\":"); Serial.print(snr, 1);
+      Serial.print(",\"hr\":"); Serial.print(pkt.body.hr_bpm_x10 / 10.0f, 1);
+      Serial.print(",\"rr\":"); Serial.print(pkt.body.rr_ms);
+      Serial.print(",\"rmssd\":"); Serial.print(pkt.body.rmssd_x10 / 10.0f, 1);
+      Serial.print(",\"sdnn\":"); Serial.print(pkt.body.sdnn_x10 / 10.0f, 1);
+      Serial.print(",\"i_ma\":"); Serial.print(iAvgMa, 2);
+      Serial.print(",\"p_mw\":"); Serial.print(pBatMw, 1);
+      Serial.print(",\"rem_h\":"); Serial.print(pkt.body.rem_hours);
+      Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
+      Serial.print(",\"shift\":0,\"n\":0,\"total\":"); Serial.print(totalRx);
+      Serial.print(",\"valid\":"); Serial.print(validRx);
+      Serial.print(",\"lost\":"); Serial.print(lostPkts);
+      Serial.print(",\"rf_err\":"); Serial.print(crcErr);
+      Serial.print(",\"auth_fail\":"); Serial.print(authFail);
+      Serial.print(",\"replay\":"); Serial.print(replayDrop);
+      Serial.println("}");
+    }
+    sendAckOrPendingCfg(true, pkt.hdr.boot_id, pkt.hdr.seq);
+    lastRxOkMs = millis();
+    return;
+  }
+
+  // ================= NHANH 2: GOI PLAINTEXT V2.2 (CHI CHAP NHAN KHI TAT BAO MAT) =================
+  if (rxSecEnabled) {
+    // Khong phong bat: dang bat bao mat -> TU CHOI moi goi plaintext!
+    // Ngoai le duy nhat: neu nguoi dung vua bam CTRL de bat lai bao mat cho TX vua rut pin -> gui CFG plaintext de bat lai!
+    authFail++;
+    if (usbTxOk()) Serial.println("# [F103 SEC] TU CHOI GOI PLAINTEXT khi AES-128-CCM dang BAT!");
+    emitSecErrJson("PLAIN_REJECT", 0, idx, rssi, snr);
+    if (rxHasPendingCfg && (rxPendingCfg.ctrlFlags & CFG_CTRL_VALID)) {
+      sendAckOrPendingCfg(false, 0, 0);
+    }
+    return;
+  }
 
   if (idx == (int)sizeof(Stm32StatusPkt)) {
     Stm32StatusPkt sp;
@@ -461,7 +827,7 @@ static void handlePacket(int pktSize) {
           Serial.print(" dBm | SNR="); Serial.println(snr, 1);
           Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(sp.seq);
           Serial.print(",\"mode\":"); Serial.print(curMode);
-          Serial.print(",\"len\":8,\"status\":\""); Serial.print(sName);
+          Serial.print(",\"sec_on\":false,\"alg\":0,\"dec_us\":0,\"len\":8,\"status\":\""); Serial.print(sName);
           Serial.print("\",\"rst\":\""); Serial.print(resetCauseName(sp.status >> 4));
           Serial.print("\",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
           Serial.print(",\"bat_on\":"); Serial.print(batOn ? "true" : "false");
@@ -474,54 +840,11 @@ static void handlePacket(int pktSize) {
           Serial.print(",\"valid\":"); Serial.print(validRx);
           Serial.print(",\"lost\":"); Serial.print(lostPkts);
           Serial.print(",\"rf_err\":"); Serial.print(crcErr);
+          Serial.print(",\"auth_fail\":"); Serial.print(authFail);
+          Serial.print(",\"replay\":"); Serial.print(replayDrop);
           Serial.println("}");
         }
-        // Neu RX dang cho doi cau hinh -> gui CFG1 thay vi ACK1 de dong bo ca trong che do 8B Status!
-        if (rxHasPendingCfg) {
-          Stm32CfgPkt cfgPkt;
-          buildRxCfgPkt(rxPendingCfg, cfgPkt);
-          delay(5);
-          rxSendLoRaSafe((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
-
-          uint8_t ackBuf[16];
-          uint8_t ackLen = 0;
-          bool acked = false;
-          uint32_t w0 = millis();
-          uint16_t waitMs = calcRxCfgAckWaitMs(rxActiveCfg);
-          while (millis() - w0 < waitMs) {
-            IWatchdog.reload();
-            int ps = LoRa.parsePacket();
-            if (ps > 0) {
-              while (LoRa.available() && ackLen < sizeof(ackBuf)) ackBuf[ackLen++] = (uint8_t)LoRa.read();
-              if (ackLen == sizeof(Stm32CfgAckPkt)) {
-                Stm32CfgAckPkt cack;
-                memcpy(&cack, ackBuf, sizeof(cack));
-                if (cack.magic == LORA_CFG_ACK_MAGIC && cack.cfg_crc16 == cfgPkt.crc16 &&
-                    cack.crc16 == stm32Crc16((const uint8_t*)&cack, sizeof(cack) - 2)) {
-                  acked = true;
-                }
-              }
-              break;
-            }
-            delay(2);
-          }
-          if (acked) {
-            rxHasPendingCfg = false;
-            if (!(rxPendingCfg.ctrlFlags & CFG_CTRL_ONLY)) applyCustomRf(rxPendingCfg.sf, rxPendingCfg.bwHz, rxPendingCfg.crDenom, rxPendingCfg.txPowerDbm,
-                          rxPendingCfg.ocpMa, rxPendingCfg.preambleLen, rxPendingCfg.periodMs, rxPendingCfg.pktType,
-                          "OTA SYNC OK (8B -> TX da xac nhan):");
-            emitRxOtaJson("OK", rxPendingCfg);
-          } else if (--rxPendingRetries == 0) {
-            rxHasPendingCfg = false;
-            Serial.println("# [F103 RX] OTA that bai sau 3 lan thu (8B) -> Giu nguyen mode cu!");
-            emitRxOtaJson("FAIL", rxPendingCfg);
-          }
-        } else {
-          // Tra ACK1 binh thuong de TX ve Sleep som nhat
-          Stm32AckPkt ack = { LORA_ACK_MAGIC, sp.seq };
-          delay(5);
-          rxSendLoRaSafe((const uint8_t*)&ack, sizeof(ack));
-        }
+        sendAckOrPendingCfg(false, 0, sp.seq);
         lastRxOkMs = millis();
       } else {
         crcErr++;
@@ -546,7 +869,6 @@ static void handlePacket(int pktSize) {
                     newCfg.ocpMa, newCfg.preambleLen, newCfg.periodMs, newCfg.pktType,
                     "OTA CAP NHAT TU TX:");
       emitRxOtaJson("TX_AUTO", rxActiveCfg);
-      // Lenh cua nguoi dung dang cho (neu co) van giu nguyen, gui o goi ke tiep
       lastRxOkMs = millis();
       return;
     }
@@ -562,16 +884,7 @@ static void handlePacket(int pktSize) {
   if (calcCrc != rxCrc) {
     crcErr++;
     Serial.print("# [F103 RX] LOI CRC16 seq="); Serial.println(hdr.seq);
-    Serial.print("@LORA {\"ok\":false,\"err\":\"CRC16_ERR\",\"seq\":"); Serial.print(hdr.seq);
-    Serial.print(",\"mode\":"); Serial.print(hdr.mode);
-    Serial.print(",\"alg\":0,\"len\":"); Serial.print(idx);
-    Serial.print(",\"rssi\":"); Serial.print(rssi);
-    Serial.print(",\"snr\":"); Serial.print(snr, 1);
-    Serial.print(",\"total\":"); Serial.print(totalRx);
-    Serial.print(",\"valid\":"); Serial.print(validRx);
-    Serial.print(",\"lost\":"); Serial.print(lostPkts);
-    Serial.print(",\"rf_err\":"); Serial.print(crcErr);
-    Serial.println(",\"auth_fail\":0,\"replay\":0}");
+    emitSecErrJson("CRC16_ERR", hdr.seq, idx, rssi, snr);
 #if TFT_ENABLE
     lastRxMs = millis();
     tftUpdate(rssi, snr, 0, 0, 0, 0, 0, 0, nullptr, 0, true);
@@ -603,16 +916,11 @@ static void handlePacket(int pktSize) {
   float iAvgMa = avgCurrMaX100 / 100.0f;
   float pBatMw = (iAvgMa * ((float)LEGION5_SUPPLY_MV / 1000.0f)) * (100.0f / (float)LEGION5_EFF_PCT);
 
-  // Dong trang thai '#' va @LORA JSON chi gui khi PC dang mo COM (chong treo USB-CDC!)
   if (usbTxOk()) {
     Serial.print("# [F103 RX] OK seq="); Serial.print(hdr.seq);
     Serial.print(" | M"); Serial.print(hdr.mode);
-    Serial.print(" "); Serial.print(idx); Serial.print("B");
-    Serial.print(" | RSSI="); Serial.print(rssi);
-    Serial.print(" dBm | SNR="); Serial.print(snr, 1);
-    Serial.print(" dB | I="); Serial.print(iAvgMa, 2);
-    Serial.print("mA | Rem="); Serial.print(remHours);
-    Serial.print("h | lost="); Serial.println(lostPkts);
+    Serial.print(" "); Serial.print(idx); Serial.print("B | RSSI="); Serial.print(rssi);
+    Serial.print(" dBm | SNR="); Serial.println(snr, 1);
 
     Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(hdr.seq);
     Serial.print(",\"node\":"); Serial.print(hdr.node_id);
@@ -621,7 +929,7 @@ static void handlePacket(int pktSize) {
     Serial.print(",\"case\":"); Serial.print(ecgCase);
     Serial.print(",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
     Serial.print(",\"adr_st\":"); Serial.print(adrSt);
-    Serial.print(",\"alg\":0,\"len\":"); Serial.print(idx);
+    Serial.print(",\"sec_on\":false,\"alg\":0,\"len\":"); Serial.print(idx);
     Serial.print(",\"dec_us\":0,\"rssi\":"); Serial.print(rssi);
     Serial.print(",\"snr\":"); Serial.print(snr, 1);
     Serial.print(",\"hr\":"); Serial.print(hrX10 / 10.0f, 1);
@@ -632,72 +940,16 @@ static void handlePacket(int pktSize) {
     Serial.print(",\"p_mw\":"); Serial.print(pBatMw, 1);
     Serial.print(",\"rem_h\":"); Serial.print(remHours);
     Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
-    Serial.print(",\"shift\":0,\"n\":"); Serial.print(nWave);
-    Serial.print(",\"total\":"); Serial.print(totalRx);
+    Serial.print(",\"shift\":0,\"n\":0,\"total\":"); Serial.print(totalRx);
     Serial.print(",\"valid\":"); Serial.print(validRx);
     Serial.print(",\"lost\":"); Serial.print(lostPkts);
     Serial.print(",\"rf_err\":"); Serial.print(crcErr);
-    Serial.print(",\"auth_fail\":0,\"replay\":0");
-    if (wavePtr && nWave > 0) {
-      Serial.print(",\"wave\":[");
-      for (uint16_t i = 0; i < nWave; i++) {
-        if (i) Serial.write(',');
-        Serial.print(wavePtr[i]);
-      }
-      Serial.print("]");
-    }
+    Serial.print(",\"auth_fail\":"); Serial.print(authFail);
+    Serial.print(",\"replay\":"); Serial.print(replayDrop);
     Serial.println("}");
   }
 
-  // Neu RX co cau hinh moi cho gui -> gui CFG1 trong cua so ACK de TX tu cap nhat!
-  if (rxHasPendingCfg) {
-    Stm32CfgPkt cfgPkt;
-    buildRxCfgPkt(rxPendingCfg, cfgPkt);
-    delay(5);
-    rxSendLoRaSafe((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
-    Serial.print("# [F103 RX] OTA CFG1 -> TX (con ");
-    Serial.print(rxPendingRetries);
-    Serial.println(" lan thu)");
-
-    // Cho CKA1 tu TX xac nhan da nhan cau hinh moi
-    uint16_t waitMs = calcRxCfgAckWaitMs(rxActiveCfg);
-    uint32_t t0 = millis();
-    bool acked = false;
-    while (millis() - t0 < waitMs) {
-      IWatchdog.reload();
-      int ps = LoRa.parsePacket();
-      if (ps == (int)sizeof(Stm32CfgAckPkt)) {
-        uint8_t ab[8];
-        int ai = 0;
-        while (LoRa.available() && ai < 8) ab[ai++] = (uint8_t)LoRa.read();
-        Stm32CfgAckPkt ack;
-        memcpy(&ack, ab, sizeof(ack));
-        if (ack.magic == LORA_CFG_ACK_MAGIC && ack.cfg_crc16 == cfgPkt.crc16 &&
-            ack.crc16 == stm32Crc16((const uint8_t*)&ack, sizeof(ack) - 2)) {
-          acked = true;
-          break;
-        }
-      }
-      delay(2);
-    }
-    if (acked) {
-      rxHasPendingCfg = false;
-      if (!(rxPendingCfg.ctrlFlags & CFG_CTRL_ONLY)) applyCustomRf(rxPendingCfg.sf, rxPendingCfg.bwHz, rxPendingCfg.crDenom, rxPendingCfg.txPowerDbm,
-                    rxPendingCfg.ocpMa, rxPendingCfg.preambleLen, rxPendingCfg.periodMs, rxPendingCfg.pktType,
-                    "OTA SYNC OK (TX da xac nhan):");
-      emitRxOtaJson("OK", rxPendingCfg);
-    } else if (--rxPendingRetries == 0) {
-      rxHasPendingCfg = false;
-      Serial.println("# [F103 RX] OTA that bai sau 3 lan thu -> Giu nguyen mode cu de khong mat song!");
-      emitRxOtaJson("FAIL", rxPendingCfg);
-    }
-  } else {
-    // Gui ACK binh thuong ve TX o +20 dBm
-    Stm32AckPkt ack = { LORA_ACK_MAGIC, hdr.seq };
-    delay(5);
-    rxSendLoRaSafe((const uint8_t*)&ack, sizeof(ack));
-  }
-
+  sendAckOrPendingCfg(false, 0, hdr.seq);
   lastRxOkMs = millis();
 #if TFT_ENABLE
   lastRxMs = millis();
@@ -712,7 +964,12 @@ void setup() {
 #if USE_UART_LOG
   Serial.begin(115200);
   delay(300);
-  Serial.println("\n# ===== STM32F103C8T6 LoRa RX V2.2 (Ra-02 433 MHz) =====");
+  secCtx.init(LORA_SEC_PSK);
+  rxCfgEpoch = (uint8_t)(((HAL_GetUIDw0() ^ micros()) & 0x7FU) | 1U);
+  Serial.println("\n# ===== STM32F103C8T6 LoRa RX V2.2 + AES-128-CCM (Ra-02 433 MHz) =====");
+#else
+  secCtx.init(LORA_SEC_PSK);
+  rxCfgEpoch = (uint8_t)(((HAL_GetUIDw0() ^ micros()) & 0x7FU) | 1U);
 #endif
 
   IWatchdog.begin(10000000);
@@ -883,9 +1140,11 @@ void loop() {
       else if (c == '2') { curMode = MODE_FAST_TEST;   applyProfile(curMode); }
       else if (c == '3') { curMode = MODE_ULTRA_RANGE; applyProfile(curMode); }
       else if (c == 'r') {
-        totalRx = validRx = crcErr = lostPkts = 0;
+        totalRx = validRx = crcErr = lostPkts = authFail = replayDrop = 0;
         hasSeq = false;
-        Serial.println("# [F103 RX] Da reset thong ke");
+        txDataReplay.reset();
+        txCfgReplay.reset();
+        Serial.println("# [F103 RX] Da reset thong ke + cua so chong replay");
       }
     } else if (c == '\n' || c == '\r') {
       if (rxCmdLen > 0) {

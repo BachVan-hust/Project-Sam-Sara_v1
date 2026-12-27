@@ -340,6 +340,7 @@ class SerialLoggerWorker:
             "total", "valid", "lost", "crc_err",
             "hr_bpm", "rr_ms", "rmssd_ms", "sdnn_ms",
             "i_ma", "p_mw", "rem_h", "bat_wh", "pc_bat_pct",
+            "sec_on", "alg", "dec_us", "auth_fail", "replay", "boot_id",
         ])
         self._csv_file.flush()
         self._raw_file = open(raw_path, "w", encoding="utf-8")
@@ -487,6 +488,8 @@ class SerialLoggerWorker:
                                 obj.get("hr", ""), obj.get("rr", ""), obj.get("rmssd", ""), obj.get("sdnn", ""),
                                 obj.get("i_ma", ""), obj.get("p_mw", ""), obj.get("rem_h", ""), obj.get("bat_wh", ""),
                                 get_pc_battery_status().get("pct", ""),
+                                obj.get("sec_on", ""), obj.get("alg", ""), obj.get("dec_us", ""),
+                                obj.get("auth_fail", 0), obj.get("replay", 0), obj.get("boot", ""),
                             ])
                             self._csv_file.flush()
                         self.q.put({"type": "pkt", "data": obj})
@@ -499,7 +502,7 @@ class SerialLoggerWorker:
                     except json.JSONDecodeError:
                         pass
                 elif line.startswith("#"):
-                    lvl = "ERR" if ("LOI" in line or "ERR" in line) else "INFO"
+                    lvl = "ERR" if ("LOI" in line or "ERR" in line or "AUTH_FAIL" in line or "REPLAY" in line or "TU CHOI" in line or "CANH BAO" in line) else "INFO"
                     self._emit_log(lvl, line)
             except Exception as exc:
                 self._emit_log("ERR", f"Mat ket noi Serial: {exc}")
@@ -513,7 +516,7 @@ class SerialLoggerWorker:
 class LoraLoggerDesktopApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("STM32 LoRa Terminal — LowPower V2.2 + OTA (Backend V2.1/V2.2 • UI V2)")
+        self.root.title("STM32 LoRa Terminal — LowPower V2.2 + AES-128-CCM (Closed-Loop Security)")
         sw = self.root.winfo_screenwidth()
         sh = self.root.winfo_screenheight()
         win_w = min(1440, max(1060, sw - 40))
@@ -635,6 +638,13 @@ class LoraLoggerDesktopApp:
         self._adr_last_lost_total: int = 0
         self.tx_stop_on = False
         self.tx_auto_lo_on = True  # Khop mac dinh firmware TX V2.1/V2.2 (autoLeadOff = true)
+        self.tx_sec_on = False
+        self.tx_sec_hw_confirmed: Optional[bool] = None  # Trang thai AES-128-CCM THAT tu goi tin RX/TX (khong phong bat!)
+        self._last_sec_resync_t: float = 0.0
+        self.sec_dec_us: int = 0
+        self.sec_auth_fail: int = 0
+        self.sec_replay: int = 0
+        self.sec_boot_id: str = "--"
         self._last_rx_seq: Optional[int] = None
         self.m1_last_rst: str = "--"
         self._user_disconnected: bool = False
@@ -995,6 +1005,9 @@ class LoraLoggerDesktopApp:
         self.lo_toggle_btn = tk.Button(en_top, text="LO±: OFF (l)", command=self._toggle_tx_auto_lo,
                                        relief="flat", cursor="hand2", padx=6, pady=1, font=(FONT_SEMI, 7))
         self.lo_toggle_btn.pack(side="right", padx=(3, 0))
+        self.sec_toggle_btn = tk.Button(en_top, text="🔓 AES: OFF (k)", command=self._toggle_tx_sec,
+                                        relief="flat", cursor="hand2", padx=6, pady=1, font=(FONT_SEMI, 7))
+        self.sec_toggle_btn.pack(side="right", padx=(3, 0))
         self.stop_toggle_btn = tk.Button(en_top, text="STOP: OFF (p)", command=self._toggle_tx_stop,
                                          relief="flat", cursor="hand2", padx=6, pady=1, font=(FONT_SEMI, 7))
         self.stop_toggle_btn.pack(side="right")
@@ -1010,6 +1023,8 @@ class LoraLoggerDesktopApp:
         self.en_info_lbl.pack(fill="x", pady=(2, 0))
         self.en_ctrl_lbl = self._reg_lbl(tk.Label(self.en_card, text="Dieu khien: THU CONG  •  Nhip: Observe -> Decide -> Adapt -> Verify", font=(FONT_SEMI, 7), anchor="w"), "up", "panel")
         self.en_ctrl_lbl.pack(fill="x", pady=(1, 0))
+        self.sec_status_lbl = self._reg_lbl(tk.Label(self.en_card, text="🔓 AES-128-CCM: Chua xac nhan tu phan cung", font=(FONT_MONO, 7, "bold"), anchor="w"), "muted", "panel")
+        self.sec_status_lbl.pack(fill="x", pady=(1, 0))
 
         # Chart row: drawing toolbar + main canvas
         crow = self._reg_frame(tk.Frame(chart_area), "canvas")
@@ -2184,6 +2199,34 @@ class LoraLoggerDesktopApp:
                 bg=T["warn"] if self.tx_auto_lo_on else T["btn_bg"],
                 fg="#ffffff" if self.tx_auto_lo_on else T["muted"],
             )
+            if hasattr(self, "sec_toggle_btn"):
+                if self.tx_sec_on:
+                    if self.tx_sec_hw_confirmed is True:
+                        self.sec_toggle_btn.configure(text="🔒 AES: ON ✓", bg=T["up"], fg="#ffffff")
+                    else:
+                        self.sec_toggle_btn.configure(text="🔒 AES: ⏳ BAT...", bg=T["warn"], fg="#ffffff")
+                else:
+                    if self.tx_sec_hw_confirmed is True:
+                        self.sec_toggle_btn.configure(text="🔓 AES: ⏳ TAT...", bg=T["warn"], fg="#ffffff")
+                    else:
+                        self.sec_toggle_btn.configure(text="🔓 AES: OFF (k)", bg=T["btn_bg"], fg=T["muted"])
+            if hasattr(self, "sec_status_lbl"):
+                if self.tx_sec_hw_confirmed is True:
+                    has_atk = (self.sec_auth_fail > 0 or self.sec_replay > 0)
+                    self.sec_status_lbl.configure(
+                        text=f"🔒 AES-128-CCM ON (TX+RX XAC NHAN) • dec={self.sec_dec_us}µs • Boot#{self.sec_boot_id} • AuthFail:{self.sec_auth_fail} • Replay:{self.sec_replay}",
+                        fg=T["down"] if has_atk else T["up"],
+                    )
+                elif self.tx_sec_hw_confirmed is False:
+                    self.sec_status_lbl.configure(
+                        text=f"🔓 BAO MAT TAT (Plaintext 8B/32B) • AuthFail:{self.sec_auth_fail} • Replay:{self.sec_replay}",
+                        fg=T["muted"],
+                    )
+                else:
+                    self.sec_status_lbl.configure(
+                        text="🔒 AES-128-CCM: Chua nhan goi xac nhan tu phan cung TX/RX",
+                        fg=T["muted"],
+                    )
             bm_short = self.tx_bat_mode_var.get().split(" ")[0]
             if self.tx_ecg_alert_on:
                 bm_short = "ALERT"
@@ -2250,6 +2293,8 @@ class LoraLoggerDesktopApp:
             flags |= 0x08  # CFG_CTRL_STOP
         if self.tx_auto_lo_on:
             flags |= 0x10  # CFG_CTRL_AUTO_LO
+        if self.tx_sec_on:
+            flags |= 0x40  # CFG_CTRL_SEC (AES-128-CCM)
         return flags
 
     def _send_tx_ctrl_ota(self, single_char: str) -> None:
@@ -2303,6 +2348,15 @@ class LoraLoggerDesktopApp:
         self._record_cfg_history(f"LO± {'ON' if self.tx_auto_lo_on else 'OFF'}", cfg)
         self._send_tx_ctrl_ota("l")
         self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Auto Lead-Off (PC0/PC14): {'ON' if self.tx_auto_lo_on else 'OFF'} (OTA CTRL -> TX)")
+
+    def _toggle_tx_sec(self) -> None:
+        self.tx_sec_on = not self.tx_sec_on
+        self._last_sec_resync_t = time.monotonic()
+        self._refresh_tx_flag_buttons()
+        cfg = self._parse_rf_split()
+        self._record_cfg_history(f"AES-CCM {'ON' if self.tx_sec_on else 'OFF'}", cfg)
+        self._send_tx_ctrl_ota("k")
+        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Yeu cau {'BAT' if self.tx_sec_on else 'TAT'} bao mat AES-128-CCM (cho TX+RX xac nhan OTA)...")
 
     def _auto_set_period(self) -> None:
         if self.tx_auto_bat_on:
@@ -2865,7 +2919,15 @@ class LoraLoggerDesktopApp:
                 self._append_log("INFO", f"[{ts}] ↻ RX AUTO-FALLBACK -> {desc}")
             else:
                 self._append_log("INFO", f"[{ts}] ℹ Dong bo cau hinh RX hien tai: {desc}")
+            if ota.get("sec_on") is not None:
+                hw_sec = bool(ota.get("sec_on"))
+                self.tx_sec_hw_confirmed = hw_sec
+                self.tx_sec_on = hw_sec
+                self._refresh_tx_flag_buttons()
         elif st == "FAIL":
+            if self.tx_sec_hw_confirmed is not None and self.tx_sec_on != self.tx_sec_hw_confirmed:
+                self.tx_sec_on = self.tx_sec_hw_confirmed
+                self._refresh_tx_flag_buttons()
             self.ota_status_lbl.configure(text=f"✗ [{ts}] OTA THAT BAI — giu mode cu ({desc})", fg=self.T["down"])
             self.foot_lbl.configure(text=f"OTA FAIL: TX khong tra loi CKA1 sau 3 lan thu, giu nguyen {desc}")
             self._append_log("ERR", f"[{ts}] ✗ OTA THAT BAI — RX giu nguyen {desc}")
@@ -2987,6 +3049,35 @@ class LoraLoggerDesktopApp:
                     )
             elif prev_hw is not hw_adr_on and hw_adr_on == self.tx_adr_on:
                 self._append_log("INFO", f"[{ts}] ✓ XAC NHAN PHAN CUNG TX: Auto ADR dang {'CHAY (ON)' if hw_adr_on else 'TAT (OFF)'}")
+
+        # Closed-Loop Security Truth: doc trang thai AES-128-CCM THAT tu goi tin RX/TX (khong phong bat!)
+        if not is_no_lora and d.get("sec_on") is not None:
+            hw_sec_on = bool(d.get("sec_on"))
+            prev_sec_hw = self.tx_sec_hw_confirmed
+            self.tx_sec_hw_confirmed = hw_sec_on
+            if d.get("dec_us") is not None:
+                self.sec_dec_us = int(d.get("dec_us", 0) or 0)
+            if d.get("auth_fail") is not None:
+                self.sec_auth_fail = int(d.get("auth_fail", 0) or 0)
+            if d.get("replay") is not None:
+                self.sec_replay = int(d.get("replay", 0) or 0)
+            if d.get("boot") is not None:
+                self.sec_boot_id = str(d.get("boot"))
+            err_code = str(d.get("err", "") or "")
+            if err_code in ("AUTH_FAIL", "REPLAY", "PLAIN_REJECT"):
+                self._append_log("ERR", f"[{ts}] 🛡 CANH BAO BAO MAT ({err_code}) seq={d.get('seq', 0)} | AuthFail={self.sec_auth_fail} Replay={self.sec_replay}")
+            if prev_sec_hw is None:
+                # Goi dau tien sau ket noi: dong bo nut theo dung trang thai phan cung that!
+                self.tx_sec_on = hw_sec_on
+            elif prev_sec_hw is not hw_sec_on and hw_sec_on == self.tx_sec_on:
+                self._append_log("INFO", f"[{ts}] ✓ XAC NHAN PHAN CUNG TX+RX: AES-128-CCM dang {'BAT (ON)' if hw_sec_on else 'TAT (Plaintext)'}")
+            elif hw_sec_on != self.tx_sec_on and err_code != "PLAIN_REJECT":
+                now_m = time.monotonic()
+                if now_m - self._last_sec_resync_t >= 10.0:
+                    self._last_sec_resync_t = now_m
+                    self._send_tx_ctrl_ota("k")
+                    self._append_log("INFO", f"[{ts}] ↻ AES-CCM LECH TRANG THAI (App={'ON' if self.tx_sec_on else 'OFF'}, HW={'ON' if hw_sec_on else 'OFF'}) -> Gui lai OTA CTRL!")
+            self._refresh_tx_flag_buttons()
 
         # Cap nhat live the ADAPTIVE EMBEDDED SYSTEM (ADR) ngay ca khi chi cam 1 cap USB o RX!
         if not is_no_lora:
