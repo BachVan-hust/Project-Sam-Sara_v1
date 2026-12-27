@@ -87,7 +87,7 @@ static bool parseRxCfgPkt(const uint8_t* buf, int len, RxRfConfig& out, uint16_t
   out.txPowerDbm  = (int8_t)((p.tx_power_dbm < 2) ? 2 : (p.tx_power_dbm > 20 ? 20 : p.tx_power_dbm));
   out.ocpMa       = (p.ocp_ma < 45) ? 45 : (p.ocp_ma > 240 ? 240 : p.ocp_ma);
   out.preambleLen = (p.preamble_len < 6) ? 6 : (p.preamble_len > 20 ? 20 : p.preamble_len);
-  out.pktType     = (p.pkt_type == 2) ? 2 : (p.pkt_type == 3 ? 3 : 1);
+  out.pktType     = (p.pkt_type == 1) ? 1 : 3; // Chi dung 8B Status (3) hoac 32B Vitals (1)
   out.bwHz        = (uint32_t)p.bw_khz_x10 * 100UL;
   if (out.bwHz <= 62500) out.bwHz = 62500;
   else if (out.bwHz <= 125000) out.bwHz = 125000;
@@ -409,7 +409,7 @@ static void handleCustomCfgLine(const char* line) {
     if (pre > 20) pre = 20;
     if (per < 400) per = 400;
     if (per > 30000) per = 30000;
-    pkt = (pkt == 2) ? 2 : (pkt == 3 ? 3 : 1);
+    pkt = (pkt == 1) ? 1 : 3; // Chi dung 8B Status (3) hoac 32B Vitals (1)
     uint8_t cf = (nParsed >= 9) ? (uint8_t)((cflags & 0x1F) | CFG_CTRL_VALID) : 0;
 
     RxRfConfig next = {(uint8_t)sf, (uint32_t)bw, (uint8_t)cr, (int8_t)pwr,
@@ -598,14 +598,6 @@ static void handlePacket(int pktSize) {
     sdnnX10       = p->sdnn_x10;
     avgCurrMaX100 = p->avg_curr_ma_x100;
     remHours      = p->rem_hours;
-  } else if (hdr.mode == MODE_FAST_TEST && idx == (int)sizeof(Stm32FastTestPkt)) {
-    const Stm32FastTestPkt* p = (const Stm32FastTestPkt*)raw;
-    hrX10         = p->hr_bpm_x10;
-    rrMs          = p->rr_ms;
-    avgCurrMaX100 = p->avg_curr_ma_x100;
-    remHours      = p->rem_hours;
-    nWave         = p->n_samples <= LORA_FAST_SAMPLES ? p->n_samples : LORA_FAST_SAMPLES;
-    wavePtr       = p->samples;
   }
 
   float iAvgMa = avgCurrMaX100 / 100.0f;

@@ -51,11 +51,6 @@ static ecg::PreFilter   ecgPre;
 static ecg::QrsDetector ecgQrs;
 static ecg::HrvStats    ecgHrv;
 
-static int16_t  ecgRing[LORA_FAST_SAMPLES] = {0};
-static uint16_t ecgRingHead     = 0;
-static uint8_t  ecgDecimCnt     = 0;
-static float    ecgDecimSum     = 0.0f;
-static float    ecgDecimPrev    = 0.0f;
 static uint32_t ecgLastBeatMs   = 0;
 static uint32_t ecgMonStartMs   = 0;      // Moc bat dau theo doi lien tuc (reset khi tuot dien cuc / bao hoa / sau STOP)
 static uint8_t  ecgBeatRun      = 0;      // So nhip hop le lien tiep ke tu lan mat nhip gan nhat
@@ -183,25 +178,10 @@ static void processEcgHalf(const uint16_t* samples, uint16_t count, bool loOff) 
   }
 
   for (uint16_t i = 0; i < count; i++) {
-    // Quy doi ADC 12-bit sang mV quanh 0 (-1650..+1650 mV) cho ecg_dsp
+    // Quy doi ADC 12-bit sang mV quanh 0 (-1650..+1650 mV) cho ecg_dsp (khong luu raw wave)
     float xMv = ((float)samples[i] - 2048.0f) * (3300.0f / 4095.0f);
     float afterNotch = 0.0f;
-    float filtered   = ecgPre.step(xMv, &afterNotch);
-
-    // Giam tan 5:1 (500 Hz -> 100 Hz) co loc trung binh 5 mau (anti-aliasing) + comb 50Hz
-    ecgDecimSum += filtered;
-    if (++ecgDecimCnt >= 5U) {
-      float avg5   = ecgDecimSum * 0.2f;
-      float clean  = 0.5f * (avg5 + ecgDecimPrev); // Triet not du am 50Hz tai fs_out/2
-      ecgDecimPrev = avg5;
-      ecgDecimSum  = 0.0f;
-      ecgDecimCnt  = 0;
-      float scaled = clean * 2.0f;
-      if (scaled > 32000.0f) scaled = 32000.0f;
-      if (scaled < -32000.0f) scaled = -32000.0f;
-      ecgRing[ecgRingHead] = (int16_t)scaled;
-      ecgRingHead = (uint16_t)((ecgRingHead + 1U) % LORA_FAST_SAMPLES);
-    }
+    (void)ecgPre.step(xMv, &afterNotch);
 
     // Chi xac nhan QRS khi KHONG tuot dien cuc va KHONG bao hoa ADC
     if (!loOff && !saturated && ecgQrs.step(afterNotch)) {
@@ -441,7 +421,7 @@ static bool parseCfgPkt(const uint8_t* buf, uint8_t len, TxRfConfig& out, uint16
   out.txPowerDbm   = (int8_t)((p.tx_power_dbm < 2) ? 2 : (p.tx_power_dbm > 20 ? 20 : p.tx_power_dbm));
   out.ocpMa        = (p.ocp_ma < 45) ? 45 : (p.ocp_ma > 240 ? 240 : p.ocp_ma);
   out.preambleLen  = (p.preamble_len < 6) ? 6 : (p.preamble_len > 20 ? 20 : p.preamble_len);
-  out.pktType      = (p.pkt_type == 2) ? 2 : (p.pkt_type == 3 ? 3 : 1);
+  out.pktType      = (p.pkt_type == 1) ? 1 : 3; // Chi dung 8B Status (3) hoac 32B Vitals (1), khong gui raw ECG 220B
   out.bwHz         = (uint32_t)p.bw_khz_x10 * 100UL;
   if (out.bwHz <= 62500) out.bwHz = 62500;
   else if (out.bwHz <= 125000) out.bwHz = 125000;
@@ -842,7 +822,7 @@ static void handleCustomCfgLine(const char* line) {
     if (pre > 20) pre = 20;
     if (per < 400) per = 400;
     if (per > 30000) per = 30000;
-    pkt = (pkt == 2) ? 2 : (pkt == 3 ? 3 : 1);
+    pkt = (pkt == 1) ? 1 : 3; // Chi dung 8B Status (3) hoac 32B Vitals (1)
 
     TxRfConfig next;
     next.sf           = (uint8_t)sf;
@@ -1019,44 +999,30 @@ static void sendPacket() {
       Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
     }
   } else {
-    Stm32FastTestPkt pkt = {};
-    // Tin hieu ECG THAT doc tu AD8232 (PC2 = ADC1_IN12, PC0 = LO-, PC14 = LO+)
+    // Fallback an toan: chuyen ve goi 32B Vitals (khong gui raw ECG 220B)
+    Stm32LongRangePkt pkt = {};
     uint8_t ecgCase = realLeadOff ? 3 : (realHrX10 > 1000 ? 1 : (realHrX10 > 0 && realHrX10 < 550 ? 2 : 0));
     pkt.hdr.magic        = LORA_STM32_MAGIC;
     pkt.hdr.version      = LORA_STM32_VERSION;
-    pkt.hdr.mode         = MODE_FAST_TEST;
+    pkt.hdr.mode         = MODE_LONG_RANGE;
     pkt.hdr.node_id      = LORA_NODE_ID;
     pkt.hdr.flags        = packetFlags(ecgCase);
     pkt.hdr.seq          = seq++;
     pkt.hdr.tx_uptime_ms = t0;
-    pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;
-    pkt.rem_hours        = lastRemHours;
-    pkt.n_samples        = LORA_FAST_SAMPLES;
     pkt.hr_bpm_x10       = realHrX10;
     pkt.rr_ms            = realRrMs;
-
-    // Copy 96 mau moi nhat tu ring buffer theo dung thu tu thoi gian (cu -> moi)
-    uint16_t head = ecgRingHead;
-    for (uint16_t i = 0; i < LORA_FAST_SAMPLES; i++) {
-      pkt.samples[i] = ecgRing[(head + i) % LORA_FAST_SAMPLES];
-    }
-    pkt.crc16 = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
-
+    pkt.rmssd_x10        = realRmssdX10;
+    pkt.sdnn_x10         = realSdnnX10;
+    sampleVbatMvIfConnected();
+    pkt.vbat_mv          = lastVbatMv;
+    pkt.avg_curr_ma_x100 = lastAvgCurrMaX100;
+    pkt.rem_hours        = lastRemHours;
+    pkt.crc16            = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
     IWatchdog.reload();
     bool txOk = lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
     IWatchdog.reload();
-    if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (220B):");
-
+    if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (32B):");
     toa = millis() - t0;
-    if (usbTxOk()) {
-      Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
-      Serial.print(" | M2 220B | case="); Serial.print(ecgCase);
-      Serial.print(" | ToA="); Serial.print(toa);
-      Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
-      Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
-      Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
-      Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
-    }
   }
 
   // Cho ACK (hoac ban tin CFG1 tu RX neu ben RX vua doi thong so!)
