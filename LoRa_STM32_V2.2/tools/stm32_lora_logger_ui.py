@@ -659,6 +659,7 @@ class LoraLoggerDesktopApp:
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
         self.root.after(60, self._poll_queue)
+        self.root.after(700, lambda: self._on_connect(auto=True))
 
     # ------------------------------------------------------------------ Helpers
     def _reg_frame(self, w: tk.Widget, role: str = "panel") -> tk.Widget:
@@ -2515,17 +2516,112 @@ class LoraLoggerDesktopApp:
         else:
             self._send_cmd(tx_cmd)
 
-    def _on_connect(self) -> None:
+    def _rx_pref_path(self) -> str:
+        return os.path.join(LOG_DIR, "rx_port_pref.json")
+
+    def _load_rx_pref(self) -> Dict[str, str]:
+        try:
+            with open(self._rx_pref_path(), "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return d if isinstance(d, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_rx_pref(self, port_dev: str) -> None:
+        if not HAS_SERIAL or serial is None or not port_dev:
+            return
+        try:
+            for p in serial.tools.list_ports.comports():
+                if p.device == port_dev:
+                    pref = {"device": p.device, "serial": str(getattr(p, "serial_number", "") or ""), "hwid": str(getattr(p, "hwid", "") or "")}
+                    with open(self._rx_pref_path(), "w", encoding="utf-8") as f:
+                        json.dump(pref, f, ensure_ascii=False, indent=2)
+                    break
+        except Exception:
+            pass
+
+    def _detect_rx_port(self) -> Tuple[Optional[str], Optional[str]]:
+        """Tu dong quet & nhan dien dung cong tram RX (STM32F103), tranh chon nham TX (STM32F412)."""
+        if not HAS_SERIAL or serial is None:
+            return None, None
+        ports = list(serial.tools.list_ports.comports())
+        if not ports:
+            return None, None
+        pref = self._load_rx_pref()
+        pref_ser = pref.get("serial", "")
+        # 1) Khop ngay theo USB Serial Number da luu cua tram RX (nhanh < 5 ms)
+        if pref_ser:
+            rx_match = next((p.device for p in ports if str(getattr(p, "serial_number", "") or "") == pref_ser), None)
+            if rx_match:
+                tx_other = next((p.device for p in ports if p.device != rx_match and "0483:5740" in str(getattr(p, "hwid", ""))), None)
+                return rx_match, tx_other
+        # 2) Neu co tu 1 cong STM32 tro len -> do nhanh \nINFO\n (0.45s/cong) de phan biet RX vs TX
+        rx_found: Optional[str] = None
+        tx_found: Optional[str] = None
+        for p in ports:
+            try:
+                s = serial.Serial(p.device, 115200, timeout=0.15, write_timeout=0.3)
+                try:
+                    s.dtr = False
+                    time.sleep(0.03)
+                    s.dtr = True
+                    s.rts = True
+                    s.reset_input_buffer()
+                    s.write(b"\nINFO\n")
+                    t0 = time.monotonic()
+                    buf_lines: List[str] = []
+                    while time.monotonic() - t0 < 0.45:
+                        raw = s.readline()
+                        if raw:
+                            txt = raw.decode("utf-8", errors="replace").strip()
+                            if txt:
+                                buf_lines.append(txt)
+                            if "@OTA" in txt or "@LORA" in txt or "[F103 RX]" in txt:
+                                rx_found = p.device
+                                break
+                            if "[F412 TX]" in txt:
+                                tx_found = p.device
+                                break
+                finally:
+                    s.close()
+            except Exception:
+                continue
+        if rx_found:
+            return rx_found, tx_found
+        # 3) Fallback: neu chi co 1 cong duy nhat va khong phai TX -> dung cong do
+        if len(ports) == 1 and tx_found is None:
+            return ports[0].device, None
+        return None, tx_found
+
+    def _on_connect(self, auto: bool = False) -> None:
         if not HAS_SERIAL or serial is None:
             self.status_lbl.configure(text="Khong COM (thieu pyserial)", fg=self.T["warn"])
             self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Chua cai pyserial - van dung duoc giao dien & thiet ke RF.")
             return
-        idx = self.port_cb.current()
-        if idx < 0 or idx >= len(self.port_devices):
+        # 1 nut Ket noi thong minh: tu dong quet COM + tu dong nhan dien dung cong RX!
+        self.refresh_ports()
+        if not self.port_devices:
             self.status_lbl.configure(text="Khong COM (UI san sang)", fg=self.T["warn"])
-            self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Chua cam COM - UI van hoat dong binh thuong.")
+            if not auto:
+                self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Chua cam COM - hay cam cap USB tram RX roi bam Ket noi.")
             return
-        port = self.port_devices[idx]
+        rx_port, tx_port = self._detect_rx_port()
+        if rx_port and rx_port in self.port_devices:
+            port = rx_port
+            self.port_cb.current(self.port_devices.index(rx_port))
+            if tx_port and tx_port in self.port_devices and self.port2_var.get() == "Khong dung":
+                self.port2_var.set(tx_port)
+        elif tx_port and not rx_port:
+            # Chi cam TX, chua cam RX!
+            self.status_lbl.configure(text=f"Chi thay TX ({tx_port}), chua thay RX!", fg=self.T["warn"])
+            self._append_log("ERR", f"[{time.strftime('%H:%M:%S')}] ⚠ Phat hien {tx_port} la mach TX, CHUA thay cong USB cua tram RX! Hay cam cap USB tram RX roi bam Ket noi.")
+            return
+        else:
+            idx = self.port_cb.current()
+            if idx < 0 or idx >= len(self.port_devices):
+                idx = 0
+                self.port_cb.current(0)
+            port = self.port_devices[idx]
         self._user_disconnected = False
         self._auto_reconn_left = 0
         ok, info = self.worker.connect(port, 115200)
@@ -3137,8 +3233,12 @@ class LoraLoggerDesktopApp:
                         self._refresh_tx_flag_buttons()
                     self._append_log(ev.get("level", "INFO"), f"[{ev.get('ts', '')}] {msg}")
                 elif t == "ota":
+                    if self.worker.port_name:
+                        self._save_rx_pref(self.worker.port_name)
                     self._handle_ota_status(ev["data"])
                 elif t == "pkt":
+                    if self.worker.port_name:
+                        self._save_rx_pref(self.worker.port_name)
                     self._handle_packet(ev["data"])
         except queue.Empty:
             pass
