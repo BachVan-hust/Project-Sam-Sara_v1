@@ -71,9 +71,13 @@ static constexpr uint16_t ADC_SAT_LOW      = 40U;    // Nguong bao hoa thap 12-b
 static constexpr uint16_t ADC_SAT_HIGH     = 4055U;  // Nguong bao hoa cao 12-bit (> 99%)
 static bool     noPulseAlert    = false;  // Canh bao tu ECG that (khac ecgAlertNow = co thu cong tu phim 'e' / RX)
 static uint32_t noPulseSeenMs   = 0;
-static bool     txNow           = false;  // Gui ngay khi vua phat hien NO_PULSE, khong cho het chu ky
+static bool     txNow           = false;  // Gui ngay khi vua phat hien NO_PULSE / doi trang thai, khong cho het chu ky
 static uint8_t  noPulseRepeatCnt = 0;     // Lap them 1 goi 8B du phong sau 1.5s khi vua bao NO_PULSE
 static uint32_t noPulseRepeatAt  = 0;
+static uint32_t aliveStableSinceMs = 0;   // Moc ALIVE on dinh lien tuc -> gian heartbeat 8B len 18s (an toan < 22s RX fallback)
+static uint8_t  prevReportedStatus = STATUS_UNKNOWN;
+static constexpr uint32_t ALIVE_QUIET_AFTER_MS = 30000UL; // 30s ALIVE lien tuc -> vao che do Adaptive Heartbeat (18s/goi)
+static constexpr uint32_t ALIVE_HEARTBEAT_MS   = 18000UL; // 18s/goi (< 22s RX Auto-Regain, giam den 4x cong suat phat!)
 static uint16_t realHrX10       = 0;
 static uint16_t realRrMs        = 0;
 static uint16_t realRmssdX10    = 0;
@@ -264,7 +268,10 @@ static void sampleRealEcgIfDue() {
   if (loOff) {
     if (!prevLo) restartEcgChain();
     ecgMonStartMs = now;
+    aliveStableSinceMs = 0;
+    if (prevReportedStatus == STATUS_ALIVE) txNow = true; // Vua tuot dien cuc khi dang ALIVE -> bao RX ngay!
     curStatus = STATUS_LEAD_OFF;
+    prevReportedStatus = curStatus;
   }
 
   if (mask & 0x01) processEcgHalf(&ecgDmaBuf[0], ECG_DMA_HALF, loOff);
@@ -310,6 +317,16 @@ static void sampleRealEcgIfDue() {
   if (curStatus != STATUS_ALIVE) {
     realHrX10 = 0; realRrMs = 0; realRmssdX10 = 0; realSdnnX10 = 0;
   }
+
+  if (curStatus == STATUS_ALIVE) {
+    if (aliveStableSinceMs == 0) aliveStableSinceMs = now;
+    if (prevReportedStatus == STATUS_NO_PULSE || prevReportedStatus == STATUS_LEAD_OFF) {
+      txNow = true; // Hoi phuc ve ALIVE -> bao ngay cho RX!
+    }
+  } else {
+    aliveStableSinceMs = 0;
+  }
+  prevReportedStatus = curStatus;
 
   if (curStatus == STATUS_NO_PULSE) {
     if (!noPulseAlert) {
@@ -638,6 +655,12 @@ static uint16_t lastRemHours      = 219;    // Thoi gian su dung con lai (gio)
 static uint32_t lastPowerCalcMs   = 0;
 
 static uint32_t getModePeriodMs(uint8_t /*mode*/) {
+  // Adaptive Heartbeat (chi ap dung cho goi 8B Status khi ALIVE on dinh >= 30s):
+  // Gian chu ky len 18s/goi (luon < 22s RX Auto-Regain) -> tiet kiem pin toi da, doi trang thai la ban ngay!
+  if (activeCfg.pktType == 3 && curStatus == STATUS_ALIVE && !medicalAlert() && !hasPendingCfg &&
+      aliveStableSinceMs > 0 && (millis() - aliveStableSinceMs >= ALIVE_QUIET_AFTER_MS)) {
+    return (activeCfg.periodMs < ALIVE_HEARTBEAT_MS) ? ALIVE_HEARTBEAT_MS : activeCfg.periodMs;
+  }
   return activeCfg.periodMs;
 }
 
