@@ -22,6 +22,15 @@ static bool     autoLeadOff = true;           // Mac dinh ON: doc chan LO-/LO+ t
 static uint8_t  curStatus   = STATUS_UNKNOWN; // PatientStatus: chi len ALIVE sau khi xac nhan du nhip that
 static uint8_t  resetCause  = RST_UNKNOWN;
 
+// Chi ghi USB-CDC khi PC dang mo cong COM (DTR=1) va hang doi TX con cho trong -> KHONG bao gio treo USB!
+static inline bool usbTxOk() {
+#if defined(USBCON)
+  return Serial.dtr() && (Serial.availableForWrite() > 0);
+#else
+  return true;
+#endif
+}
+
 // =============================================================================
 //  Module ECG Chuyen Sau (LowPower V2):
 //  - Phan cung TIM2 (500.0 Hz chuan xac) -> ADC1_IN12 (PC2) -> DMA2_Stream0
@@ -267,6 +276,7 @@ static const char* statusName(uint8_t st) {
 }
 
 static void serviceStatusLed() {
+  IWatchdog.reload(); // Giữ IWDG sống suốt quá trình phát gói dài & chờ ACK (tránh reset giả do LSI nhanh!)
   sampleRealEcgIfDue();
   // Nhap nhay LED PB2 bao trang thai module LoRa (chay duoc ca trong luc cho TX/ACK):
   //   - loraReady == true  : nhap nhay 1 s / lan (sang 150 ms)
@@ -604,16 +614,18 @@ static void applyActiveConfig(const char* label) {
     lora.setProfile(activeCfg.sf, activeCfg.bwHz, activeCfg.crDenom, LORA_SYNC_WORD,
                     activeCfg.txPowerDbm, activeCfg.preambleLen, activeCfg.ocpMa);
   }
-  Serial.print("# [F412 TX] "); Serial.print(label);
-  Serial.print(" SF"); Serial.print(activeCfg.sf);
-  Serial.print("/BW"); Serial.print(activeCfg.bwHz / 1000);
-  Serial.print("k/CR4_"); Serial.print(activeCfg.crDenom);
-  Serial.print("/+"); Serial.print((int)activeCfg.txPowerDbm);
-  Serial.print("dBm/OCP"); Serial.print(activeCfg.ocpMa);
-  Serial.print("mA/Pre"); Serial.print(activeCfg.preambleLen);
-  Serial.print("/T="); Serial.print(activeCfg.periodMs);
-  Serial.print("ms/Pkt=");
-  Serial.println(activeCfg.pktType == 2 ? "220B" : (activeCfg.pktType == 3 ? "8B_STS" : "32B"));
+  if (usbTxOk()) {
+    Serial.print("# [F412 TX] "); Serial.print(label);
+    Serial.print(" SF"); Serial.print(activeCfg.sf);
+    Serial.print("/BW"); Serial.print(activeCfg.bwHz / 1000);
+    Serial.print("k/CR4_"); Serial.print(activeCfg.crDenom);
+    Serial.print("/+"); Serial.print((int)activeCfg.txPowerDbm);
+    Serial.print("dBm/OCP"); Serial.print(activeCfg.ocpMa);
+    Serial.print("mA/Pre"); Serial.print(activeCfg.preambleLen);
+    Serial.print("/T="); Serial.print(activeCfg.periodMs);
+    Serial.print("ms/Pkt=");
+    Serial.println(activeCfg.pktType == 2 ? "220B" : (activeCfg.pktType == 3 ? "8B_STS" : "32B"));
+  }
 }
 
 static TxRfConfig resolveMissionForBattery(uint8_t missionMode, BatteryPowerMode bm) {
@@ -818,20 +830,34 @@ static void sendPacket() {
   uint32_t toa = 0;
 
   if (!loraReady) {
+    // Tu thu khoi dong lai SX1278 moi 10s neu luc cap nguon Ra-02 len cham (tranh phai bam Reset!)
+    static uint32_t lastRetryLoraMs = 0;
+    if (millis() - lastRetryLoraMs >= 10000UL) {
+      lastRetryLoraMs = millis();
+      IWatchdog.reload();
+      if (lora.begin(LORA_FREQ_HZ)) {
+        loraReady = true;
+        applyActiveConfig("AUTO-RECOVER SX1278:");
+        return;
+      }
+      IWatchdog.reload();
+    }
     updatePowerEstimate(0, 0, false);
     uint32_t curSeq = seq++;
-    Serial.print("# [F412 TX] NO_LORA seq="); Serial.print(curSeq);
-    Serial.print(" | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
-    Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
-    Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
-    Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
-    Serial.print("@LORA {\"ok\":false,\"err\":\"NO_LORA\",\"seq\":"); Serial.print(curSeq);
-    Serial.print(",\"mode\":"); Serial.print(curMode);
-    Serial.print(",\"len\":0,\"rssi\":0,\"snr\":0,\"i_ma\":"); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
-    Serial.print(",\"p_mw\":"); Serial.print(lastPowerBatMw, 1);
-    Serial.print(",\"rem_h\":"); Serial.print(lastRemHours);
-    Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
-    Serial.println(",\"total\":0,\"valid\":0,\"lost\":0,\"rf_err\":0}");
+    if (usbTxOk()) {
+      Serial.print("# [F412 TX] NO_LORA seq="); Serial.print(curSeq);
+      Serial.print(" | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+      Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
+      Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
+      Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+      Serial.print("@LORA {\"ok\":false,\"err\":\"NO_LORA\",\"seq\":"); Serial.print(curSeq);
+      Serial.print(",\"mode\":"); Serial.print(curMode);
+      Serial.print(",\"len\":0,\"rssi\":0,\"snr\":0,\"i_ma\":"); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+      Serial.print(",\"p_mw\":"); Serial.print(lastPowerBatMw, 1);
+      Serial.print(",\"rem_h\":"); Serial.print(lastRemHours);
+      Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
+      Serial.println(",\"total\":0,\"valid\":0,\"lost\":0,\"rf_err\":0}");
+    }
     return;
   }
 
@@ -885,14 +911,17 @@ static void sendPacket() {
     }
 
     IWatchdog.reload();
-    lora.sendPacket((const uint8_t*)&sp, sizeof(sp), 6000, serviceStatusLed);
+    bool txOk = lora.sendPacket((const uint8_t*)&sp, sizeof(sp), 6000, serviceStatusLed);
     IWatchdog.reload();
+    if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (8B):");
 
     toa = millis() - t0;
     const char* sName = statusName(sp.status & 0x03);
-    Serial.print("# [F412 TX] seq="); Serial.print(sp.seq);
-    Serial.print(" | M1 STS 8B="); Serial.print(sName);
-    Serial.print(" | ToA="); Serial.print(toa); Serial.println(" ms");
+    if (usbTxOk()) {
+      Serial.print("# [F412 TX] seq="); Serial.print(sp.seq);
+      Serial.print(" | M1 STS 8B="); Serial.print(sName);
+      Serial.print(" | ToA="); Serial.print(toa); Serial.println(" ms");
+    }
   } else if (sendPktType == 1) {
     Stm32LongRangePkt pkt = {};
     uint8_t ecgCase = realLeadOff ? 3 : (realHrX10 > 1000 ? 1 : (realHrX10 > 0 && realHrX10 < 550 ? 2 : 0));
@@ -914,16 +943,19 @@ static void sendPacket() {
     pkt.crc16            = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
 
     IWatchdog.reload();
-    lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
+    bool txOk = lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
     IWatchdog.reload();
+    if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (32B):");
 
     toa = millis() - t0;
-    Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
-    Serial.print(curMode == MODE_ULTRA_RANGE ? " | M3 32B | ToA=" : " | M1 32B | ToA="); Serial.print(toa);
-    Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
-    Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
-    Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
-    Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+    if (usbTxOk()) {
+      Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
+      Serial.print(curMode == MODE_ULTRA_RANGE ? " | M3 32B | ToA=" : " | M1 32B | ToA="); Serial.print(toa);
+      Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+      Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
+      Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
+      Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+    }
   } else {
     Stm32FastTestPkt pkt = {};
     // Tin hieu ECG THAT doc tu AD8232 (PC2 = ADC1_IN12, PC0 = LO-, PC14 = LO+)
@@ -949,17 +981,20 @@ static void sendPacket() {
     pkt.crc16 = stm32Crc16((const uint8_t*)&pkt, sizeof(pkt) - 2);
 
     IWatchdog.reload();
-    lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
+    bool txOk = lora.sendPacket((const uint8_t*)&pkt, sizeof(pkt), 8000, serviceStatusLed);
     IWatchdog.reload();
+    if (!txOk && lora.begin(LORA_FREQ_HZ)) applyActiveConfig("TX_TIMEOUT_REARM (220B):");
 
     toa = millis() - t0;
-    Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
-    Serial.print(" | M2 220B | case="); Serial.print(ecgCase);
-    Serial.print(" | ToA="); Serial.print(toa);
-    Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
-    Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
-    Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
-    Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+    if (usbTxOk()) {
+      Serial.print("# [F412 TX] seq="); Serial.print(pkt.hdr.seq);
+      Serial.print(" | M2 220B | case="); Serial.print(ecgCase);
+      Serial.print(" | ToA="); Serial.print(toa);
+      Serial.print(" ms | I="); Serial.print(lastAvgCurrMaX100 / 100.0f, 2);
+      Serial.print(" mA ("); Serial.print(lastPowerBatMw, 1); Serial.print(" mW)");
+      Serial.print(" | Pin Legion5 con="); Serial.print(lastRemHours);
+      Serial.print("h ("); Serial.print(lastRemHours / 24.0f, 1); Serial.println(" ngay)");
+    }
   }
 
   // Cho ACK (hoac ban tin CFG1 tu RX neu ben RX vua doi thong so!)

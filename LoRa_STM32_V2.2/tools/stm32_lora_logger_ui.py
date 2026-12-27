@@ -635,6 +635,9 @@ class LoraLoggerDesktopApp:
         self.tx_auto_lo_on = True  # Khop mac dinh firmware TX V2.1/V2.2 (autoLeadOff = true)
         self._last_rx_seq: Optional[int] = None
         self.m1_last_rst: str = "--"
+        self._user_disconnected: bool = False
+        self._last_connected_port: str = ""
+        self._auto_reconn_left: int = 0
         self.adr_state_str = "S2_ADAPTIVE"
         self.adr_metrics_str = "EWMA: -- dBm / -- dB  •  PDR10: --%  •  E_ok: -- mAs/pkt"
         self.adr_last_trans = "Chuyen gan nhat: chua co"
@@ -2523,8 +2526,11 @@ class LoraLoggerDesktopApp:
             self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] Chua cam COM - UI van hoat dong binh thuong.")
             return
         port = self.port_devices[idx]
+        self._user_disconnected = False
+        self._auto_reconn_left = 0
         ok, info = self.worker.connect(port, 115200)
         if ok:
+            self._last_connected_port = port
             self._last_rx_seq = None
             self.worker.send_cmd("\nINFO\n")  # Hoi RX V2.2 cau hinh dang chay de dong bo UI ngay
             self.root.after(3500, self._check_rx_silent_after_connect)
@@ -2537,7 +2543,29 @@ class LoraLoggerDesktopApp:
             self.worker.pulse_dtr_wake()
 
     def _on_disconnect(self) -> None:
+        self._user_disconnected = True
+        self._auto_reconn_left = 0
         self.worker.disconnect()
+
+    def _try_auto_reconnect(self) -> None:
+        if self._user_disconnected or self.worker.connected or self._auto_reconn_left <= 0:
+            return
+        self._auto_reconn_left -= 1
+        self.refresh_ports()
+        target = self._last_connected_port
+        if target and target in self.port_devices:
+            idx = self.port_devices.index(target)
+            self.port_cb.current(idx)
+            ok, _info = self.worker.connect(target, 115200)
+            if ok:
+                self._auto_reconn_left = 0
+                self._last_rx_seq = None
+                self.worker.send_cmd("\nINFO\n")
+                self.root.after(3500, self._check_rx_silent_after_connect)
+                self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] ✓ Tu dong ket noi lai {target} thanh cong!")
+                return
+        if self._auto_reconn_left > 0:
+            self.root.after(2500, self._try_auto_reconnect)
 
     def _on_retry_link(self) -> None:
         # Nut Retry THUC (khong phong bat):
@@ -3052,6 +3080,10 @@ class LoraLoggerDesktopApp:
                         fg=self.T["up"] if conn else self.T["warn"],
                     )
                     self.csv_lbl.configure(text=f"CSV: {csv_name}" if csv_name else "CSV: --")
+                    if not conn and not self._user_disconnected and self._last_connected_port and self._auto_reconn_left == 0:
+                        self._auto_reconn_left = 4
+                        self._append_log("INFO", f"[{time.strftime('%H:%M:%S')}] ↻ Mat COM {self._last_connected_port} bat ngo -> tu dong ket noi lai sau 2.5s...")
+                        self.root.after(2500, self._try_auto_reconnect)
                 elif t == "log":
                     msg = str(ev.get("msg", ""))
                     # Phat hien TX tu doi cau hinh (Auto ADR / Auto Pin) -> cap nhat UI, ghi lich su & nhap nhay xanh!

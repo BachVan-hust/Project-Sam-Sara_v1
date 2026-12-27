@@ -353,6 +353,19 @@ static void rearmRxLoraRadio(bool fallbackMaxRange, const char* reason) {
   IWatchdog.reload();
 }
 
+// Gui goi LoRa an toan: neu SX1278 dang ket TX/SPI -> tu re-arm ngay thay vi treo o endPacket()
+static bool rxSendLoRaSafe(const uint8_t* data, size_t len) {
+  IWatchdog.reload();
+  if (!LoRa.beginPacket()) {
+    rearmRxLoraRadio(false, "RX_TX_GLITCH_REARM:");
+    return false;
+  }
+  LoRa.write(data, len);
+  LoRa.endPacket();
+  IWatchdog.reload();
+  return true;
+}
+
 static void handleCustomCfgLine(const char* line) {
   if (strcmp(line, "RETRY") == 0) {
     rearmRxLoraRadio(false, "MANUAL RETRY (RE-ARM SX1278):");
@@ -468,11 +481,7 @@ static void handlePacket(int pktSize) {
           Stm32CfgPkt cfgPkt;
           buildRxCfgPkt(rxPendingCfg, cfgPkt);
           delay(5);
-          IWatchdog.reload();
-          LoRa.beginPacket();
-          LoRa.write((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
-          LoRa.endPacket();
-          IWatchdog.reload();
+          rxSendLoRaSafe((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
 
           uint8_t ackBuf[16];
           uint8_t ackLen = 0;
@@ -511,11 +520,7 @@ static void handlePacket(int pktSize) {
           // Tra ACK1 binh thuong de TX ve Sleep som nhat
           Stm32AckPkt ack = { LORA_ACK_MAGIC, sp.seq };
           delay(5);
-          IWatchdog.reload();
-          LoRa.beginPacket();
-          LoRa.write((const uint8_t*)&ack, sizeof(ack));
-          LoRa.endPacket();
-          IWatchdog.reload();
+          rxSendLoRaSafe((const uint8_t*)&ack, sizeof(ack));
         }
         lastRxOkMs = millis();
       } else {
@@ -535,11 +540,7 @@ static void handlePacket(int pktSize) {
       cack.cfg_crc16 = cfgCrc;
       cack.crc16     = stm32Crc16((const uint8_t*)&cack, sizeof(cack) - 2);
       delay(5);
-      IWatchdog.reload();
-      LoRa.beginPacket();
-      LoRa.write((const uint8_t*)&cack, sizeof(cack));
-      LoRa.endPacket();
-      IWatchdog.reload();
+      rxSendLoRaSafe((const uint8_t*)&cack, sizeof(cack));
       delay(40);
       applyCustomRf(newCfg.sf, newCfg.bwHz, newCfg.crDenom, newCfg.txPowerDbm,
                     newCfg.ocpMa, newCfg.preambleLen, newCfg.periodMs, newCfg.pktType,
@@ -661,11 +662,7 @@ static void handlePacket(int pktSize) {
     Stm32CfgPkt cfgPkt;
     buildRxCfgPkt(rxPendingCfg, cfgPkt);
     delay(5);
-    IWatchdog.reload();
-    LoRa.beginPacket();
-    LoRa.write((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
-    LoRa.endPacket();
-    IWatchdog.reload();
+    rxSendLoRaSafe((const uint8_t*)&cfgPkt, sizeof(cfgPkt));
     Serial.print("# [F103 RX] OTA CFG1 -> TX (con ");
     Serial.print(rxPendingRetries);
     Serial.println(" lan thu)");
@@ -706,11 +703,7 @@ static void handlePacket(int pktSize) {
     // Gui ACK binh thuong ve TX o +20 dBm
     Stm32AckPkt ack = { LORA_ACK_MAGIC, hdr.seq };
     delay(5);
-    IWatchdog.reload();
-    LoRa.beginPacket();
-    LoRa.write((const uint8_t*)&ack, sizeof(ack));
-    LoRa.endPacket();
-    IWatchdog.reload();
+    rxSendLoRaSafe((const uint8_t*)&ack, sizeof(ack));
   }
 
   lastRxOkMs = millis();
@@ -841,6 +834,16 @@ void loop() {
     }
   } else if (millis() - lastNoLoraMs >= 2000) {
     lastNoLoraMs = millis();
+    // Tu thu khoi dong lai SX1278 moi 10s neu luc cap nguon Ra-02 len cham (tranh phai bam Reset!)
+    static uint32_t lastRetryRxLoraMs = 0;
+    if (millis() - lastRetryRxLoraMs >= 10000UL) {
+      lastRetryRxLoraMs = millis();
+      rearmRxLoraRadio(false, "AUTO-RECOVER SX1278:");
+      if (loraReady) {
+        lastRxOkMs = millis();
+        return;
+      }
+    }
     // Uoc luong dong F103C8T6 (72 MHz) + TFT (neu bat) khi khong cam LoRa
     const float iMa = TFT_ENABLE ? 55.0f : 25.0f;
     const float pMw = (iMa * ((float)LEGION5_SUPPLY_MV / 1000.0f)) * (100.0f / (float)LEGION5_EFF_PCT);
