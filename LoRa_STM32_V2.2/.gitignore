@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+.pio/
+.pio_build/
+logs/
+*.log
+~$*.docx
+.DS_Store
+Thumbs.db
+.vscode/
