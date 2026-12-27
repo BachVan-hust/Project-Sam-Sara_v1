@@ -365,10 +365,16 @@ class SerialLoggerWorker:
             self._emit_log("ERR", msg)
             return False, msg
         try:
-            self.ser = serial.Serial(port, baud, timeout=0.25)
+            self.ser = serial.Serial(port, baud, timeout=0.25, write_timeout=0.5)
             try:
+                # Tao canh len DTR sach (False -> True) de STM32 USB-CDC tu dong xoa dem & bao RX_CFG ngay
+                self.ser.dtr = False
+                self.ser.rts = False
+                time.sleep(0.06)
                 self.ser.dtr = True
                 self.ser.rts = True
+                self.ser.reset_input_buffer()
+                self.ser.reset_output_buffer()
             except Exception:
                 pass
         except Exception as exc:
@@ -379,6 +385,7 @@ class SerialLoggerWorker:
         self.connected = True
         self.port_name = port
         self._last_pkt_ts = 0.0
+        self._rx_lines_since_connect = 0
         self._stop.clear()
         self._thread = threading.Thread(target=self._serial_loop, daemon=True)
         self._thread.start()
@@ -411,6 +418,20 @@ class SerialLoggerWorker:
         except Exception as exc:
             return False, str(exc)
 
+    def pulse_dtr_wake(self) -> None:
+        if not self.ser or not self.connected:
+            return
+        try:
+            self.ser.dtr = False
+            time.sleep(0.08)
+            self.ser.dtr = True
+            self.ser.rts = True
+            self.ser.reset_input_buffer()
+            self.ser.write(b"\nINFO\n")
+            self._emit_log("INFO", "↻ Auto-Wake USB-CDC: da kich lai DTR & gui INFO xuong RX")
+        except Exception:
+            pass
+
     def _serial_loop(self) -> None:
         while not self._stop.is_set() and self.ser:
             try:
@@ -420,6 +441,7 @@ class SerialLoggerWorker:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
+                self._rx_lines_since_connect = getattr(self, "_rx_lines_since_connect", 0) + 1
                 if self._raw_file:
                     self._raw_file.write(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] {line}\n")
                     self._raw_file.flush()
@@ -2505,9 +2527,14 @@ class LoraLoggerDesktopApp:
         if ok:
             self._last_rx_seq = None
             self.worker.send_cmd("\nINFO\n")  # Hoi RX V2.2 cau hinh dang chay de dong bo UI ngay
+            self.root.after(3500, self._check_rx_silent_after_connect)
         else:
             self.status_lbl.configure(text="Loi mo COM", fg=self.T["down"])
             self._append_log("ERR", f"[{time.strftime('%H:%M:%S')}] Khong mo duoc {port}: {info}")
+
+    def _check_rx_silent_after_connect(self) -> None:
+        if self.worker.connected and getattr(self.worker, "_rx_lines_since_connect", 0) == 0:
+            self.worker.pulse_dtr_wake()
 
     def _on_disconnect(self) -> None:
         self.worker.disconnect()

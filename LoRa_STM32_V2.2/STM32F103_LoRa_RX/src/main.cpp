@@ -117,6 +117,15 @@ static uint32_t ledPulseUntil = 0;
 static uint32_t lastRxOkMs    = 0;
 static uint32_t lastIdleBlink = 0;
 
+// Chi ghi USB-CDC khi PC dang mo cong COM (DTR=1) va hang doi TX con cho trong -> KHONG bao gio treo USB!
+static inline bool usbTxOk() {
+#if defined(USBCON)
+  return Serial.dtr() && (Serial.availableForWrite() > 0);
+#else
+  return true;
+#endif
+}
+
 // Blue Pill PC13 thuong la active-LOW; board co LED PB2 thuong la active-HIGH
 #if (PIN_STATUS_LED == PB2)
 #define LED_ON  HIGH
@@ -254,19 +263,22 @@ static void applyCustomRf(uint8_t sf, uint32_t bwHz, uint8_t crDenom, int8_t txP
     LoRa.setOCP(ocpMa);
     LoRa.enableCrc();
   }
-  Serial.print("# [F103 RX] "); Serial.print(label);
-  Serial.print(" SF"); Serial.print(sf);
-  Serial.print("/BW"); Serial.print(bwHz / 1000);
-  Serial.print("k/CR4_"); Serial.print(crDenom);
-  Serial.print("/+"); Serial.print((int)txPowerDbm);
-  Serial.print("dBm/OCP"); Serial.print(ocpMa);
-  Serial.print("mA/Pre"); Serial.print(preambleLen);
-  Serial.print("/Pkt=");
-  Serial.println(pktType == 2 ? "220B" : (pktType == 3 ? "8B_STS" : "32B"));
+  if (usbTxOk()) {
+    Serial.print("# [F103 RX] "); Serial.print(label);
+    Serial.print(" SF"); Serial.print(sf);
+    Serial.print("/BW"); Serial.print(bwHz / 1000);
+    Serial.print("k/CR4_"); Serial.print(crDenom);
+    Serial.print("/+"); Serial.print((int)txPowerDbm);
+    Serial.print("dBm/OCP"); Serial.print(ocpMa);
+    Serial.print("mA/Pre"); Serial.print(preambleLen);
+    Serial.print("/Pkt=");
+    Serial.println(pktType == 2 ? "220B" : (pktType == 3 ? "8B_STS" : "32B"));
+  }
 }
 
 static void emitRxOtaJson(const char* state, const RxRfConfig& cfg) {
 #if USE_UART_LOG
+  if (!usbTxOk()) return;
   const RxRfConfig& c = (cfg.ctrlFlags & CFG_CTRL_ONLY) ? rxActiveCfg : cfg;
   Serial.print("@OTA {\"state\":\""); Serial.print(state);
   Serial.print("\",\"sf\":"); Serial.print(c.sf);
@@ -429,26 +441,28 @@ static void handlePacket(int pktSize) {
         bool adrOn  = (sp.status & STS_FLAG_ADR) != 0;
         bool batOn  = (sp.status & STS_FLAG_BAT) != 0;
         bool stopOn = (sp.status & STS_FLAG_STOP) != 0;
-        Serial.print("# [F103 RX] STS 8B seq="); Serial.print(sp.seq);
-        Serial.print(" | "); Serial.print(sName);
-        Serial.print(" | RSSI="); Serial.print(rssi);
-        Serial.print(" dBm | SNR="); Serial.println(snr, 1);
-        Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(sp.seq);
-        Serial.print(",\"mode\":"); Serial.print(curMode);
-        Serial.print(",\"len\":8,\"status\":\""); Serial.print(sName);
-        Serial.print("\",\"rst\":\""); Serial.print(resetCauseName(sp.status >> 4));
-        Serial.print("\",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
-        Serial.print(",\"bat_on\":"); Serial.print(batOn ? "true" : "false");
-        Serial.print(",\"stop_on\":"); Serial.print(stopOn ? "true" : "false");
-        Serial.print(",\"tx_bat\":");
-        if (sp.bat_pct == BAT_PCT_UNAVAILABLE) Serial.print("null"); else Serial.print(sp.bat_pct);
-        Serial.print(",\"rssi\":"); Serial.print(rssi);
-        Serial.print(",\"snr\":"); Serial.print(snr, 1);
-        Serial.print(",\"total\":"); Serial.print(totalRx);
-        Serial.print(",\"valid\":"); Serial.print(validRx);
-        Serial.print(",\"lost\":"); Serial.print(lostPkts);
-        Serial.print(",\"rf_err\":"); Serial.print(crcErr);
-        Serial.println("}");
+        if (usbTxOk()) {
+          Serial.print("# [F103 RX] STS 8B seq="); Serial.print(sp.seq);
+          Serial.print(" | "); Serial.print(sName);
+          Serial.print(" | RSSI="); Serial.print(rssi);
+          Serial.print(" dBm | SNR="); Serial.println(snr, 1);
+          Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(sp.seq);
+          Serial.print(",\"mode\":"); Serial.print(curMode);
+          Serial.print(",\"len\":8,\"status\":\""); Serial.print(sName);
+          Serial.print("\",\"rst\":\""); Serial.print(resetCauseName(sp.status >> 4));
+          Serial.print("\",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
+          Serial.print(",\"bat_on\":"); Serial.print(batOn ? "true" : "false");
+          Serial.print(",\"stop_on\":"); Serial.print(stopOn ? "true" : "false");
+          Serial.print(",\"tx_bat\":");
+          if (sp.bat_pct == BAT_PCT_UNAVAILABLE) Serial.print("null"); else Serial.print(sp.bat_pct);
+          Serial.print(",\"rssi\":"); Serial.print(rssi);
+          Serial.print(",\"snr\":"); Serial.print(snr, 1);
+          Serial.print(",\"total\":"); Serial.print(totalRx);
+          Serial.print(",\"valid\":"); Serial.print(validRx);
+          Serial.print(",\"lost\":"); Serial.print(lostPkts);
+          Serial.print(",\"rf_err\":"); Serial.print(crcErr);
+          Serial.println("}");
+        }
         // Neu RX dang cho doi cau hinh -> gui CFG1 thay vi ACK1 de dong bo ca trong che do 8B Status!
         if (rxHasPendingCfg) {
           Stm32CfgPkt cfgPkt;
@@ -596,50 +610,51 @@ static void handlePacket(int pktSize) {
   float iAvgMa = avgCurrMaX100 / 100.0f;
   float pBatMw = (iAvgMa * ((float)LEGION5_SUPPLY_MV / 1000.0f)) * (100.0f / (float)LEGION5_EFF_PCT);
 
-  // Dong trang thai '#' doc bang mat
-  Serial.print("# [F103 RX] OK seq="); Serial.print(hdr.seq);
-  Serial.print(" | M"); Serial.print(hdr.mode);
-  Serial.print(" "); Serial.print(idx); Serial.print("B");
-  Serial.print(" | RSSI="); Serial.print(rssi);
-  Serial.print(" dBm | SNR="); Serial.print(snr, 1);
-  Serial.print(" dB | I="); Serial.print(iAvgMa, 2);
-  Serial.print("mA | Rem="); Serial.print(remHours);
-  Serial.print("h | lost="); Serial.println(lostPkts);
+  // Dong trang thai '#' va @LORA JSON chi gui khi PC dang mo COM (chong treo USB-CDC!)
+  if (usbTxOk()) {
+    Serial.print("# [F103 RX] OK seq="); Serial.print(hdr.seq);
+    Serial.print(" | M"); Serial.print(hdr.mode);
+    Serial.print(" "); Serial.print(idx); Serial.print("B");
+    Serial.print(" | RSSI="); Serial.print(rssi);
+    Serial.print(" dBm | SNR="); Serial.print(snr, 1);
+    Serial.print(" dB | I="); Serial.print(iAvgMa, 2);
+    Serial.print("mA | Rem="); Serial.print(remHours);
+    Serial.print("h | lost="); Serial.println(lostPkts);
 
-  // Dong @LORA JSON tuong thich truc tiep voi stm32_lora_logger_ui.py
-  Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(hdr.seq);
-  Serial.print(",\"node\":"); Serial.print(hdr.node_id);
-  Serial.print(",\"mode\":"); Serial.print(hdr.mode);
-  Serial.print(",\"status\":\""); Serial.print(statusName(patient)); Serial.print('"');
-  Serial.print(",\"case\":"); Serial.print(ecgCase);
-  Serial.print(",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
-  Serial.print(",\"adr_st\":"); Serial.print(adrSt);
-  Serial.print(",\"alg\":0,\"len\":"); Serial.print(idx);
-  Serial.print(",\"dec_us\":0,\"rssi\":"); Serial.print(rssi);
-  Serial.print(",\"snr\":"); Serial.print(snr, 1);
-  Serial.print(",\"hr\":"); Serial.print(hrX10 / 10.0f, 1);
-  Serial.print(",\"rr\":"); Serial.print(rrMs);
-  Serial.print(",\"rmssd\":"); Serial.print(rmssdX10 / 10.0f, 1);
-  Serial.print(",\"sdnn\":"); Serial.print(sdnnX10 / 10.0f, 1);
-  Serial.print(",\"i_ma\":"); Serial.print(iAvgMa, 2);
-  Serial.print(",\"p_mw\":"); Serial.print(pBatMw, 1);
-  Serial.print(",\"rem_h\":"); Serial.print(remHours);
-  Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
-  Serial.print(",\"shift\":0,\"n\":"); Serial.print(nWave);
-  Serial.print(",\"total\":"); Serial.print(totalRx);
-  Serial.print(",\"valid\":"); Serial.print(validRx);
-  Serial.print(",\"lost\":"); Serial.print(lostPkts);
-  Serial.print(",\"rf_err\":"); Serial.print(crcErr);
-  Serial.print(",\"auth_fail\":0,\"replay\":0");
-  if (wavePtr && nWave > 0) {
-    Serial.print(",\"wave\":[");
-    for (uint16_t i = 0; i < nWave; i++) {
-      if (i) Serial.write(',');
-      Serial.print(wavePtr[i]);
+    Serial.print("@LORA {\"ok\":true,\"seq\":"); Serial.print(hdr.seq);
+    Serial.print(",\"node\":"); Serial.print(hdr.node_id);
+    Serial.print(",\"mode\":"); Serial.print(hdr.mode);
+    Serial.print(",\"status\":\""); Serial.print(statusName(patient)); Serial.print('"');
+    Serial.print(",\"case\":"); Serial.print(ecgCase);
+    Serial.print(",\"adr_on\":"); Serial.print(adrOn ? "true" : "false");
+    Serial.print(",\"adr_st\":"); Serial.print(adrSt);
+    Serial.print(",\"alg\":0,\"len\":"); Serial.print(idx);
+    Serial.print(",\"dec_us\":0,\"rssi\":"); Serial.print(rssi);
+    Serial.print(",\"snr\":"); Serial.print(snr, 1);
+    Serial.print(",\"hr\":"); Serial.print(hrX10 / 10.0f, 1);
+    Serial.print(",\"rr\":"); Serial.print(rrMs);
+    Serial.print(",\"rmssd\":"); Serial.print(rmssdX10 / 10.0f, 1);
+    Serial.print(",\"sdnn\":"); Serial.print(sdnnX10 / 10.0f, 1);
+    Serial.print(",\"i_ma\":"); Serial.print(iAvgMa, 2);
+    Serial.print(",\"p_mw\":"); Serial.print(pBatMw, 1);
+    Serial.print(",\"rem_h\":"); Serial.print(remHours);
+    Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
+    Serial.print(",\"shift\":0,\"n\":"); Serial.print(nWave);
+    Serial.print(",\"total\":"); Serial.print(totalRx);
+    Serial.print(",\"valid\":"); Serial.print(validRx);
+    Serial.print(",\"lost\":"); Serial.print(lostPkts);
+    Serial.print(",\"rf_err\":"); Serial.print(crcErr);
+    Serial.print(",\"auth_fail\":0,\"replay\":0");
+    if (wavePtr && nWave > 0) {
+      Serial.print(",\"wave\":[");
+      for (uint16_t i = 0; i < nWave; i++) {
+        if (i) Serial.write(',');
+        Serial.print(wavePtr[i]);
+      }
+      Serial.print("]");
     }
-    Serial.print("]");
+    Serial.println("}");
   }
-  Serial.println("}");
 
   // Neu RX co cau hinh moi cho gui -> gui CFG1 trong cua so ACK de TX tu cap nhat!
   if (rxHasPendingCfg) {
@@ -767,6 +782,29 @@ void setup() {
 void loop() {
   IWatchdog.reload();
 
+#if USE_UART_LOG && defined(USBCON)
+  // Phat hien PC vua mo cong COM (canh len DTR) -> tu dong xoa dem cu & bao cau hinh RX ngay!
+  static bool     prevUsbDtr = false;
+  static uint32_t usbJamSinceMs = 0;
+  bool curDtr = Serial.dtr();
+  if (curDtr && !prevUsbDtr) {
+    rxCmdLen = 0;
+    usbJamSinceMs = 0;
+    if (Serial.availableForWrite() > 0) {
+      Serial.println("# [F103 RX] USB-CDC SAN SANG (auto-sync)");
+      emitRxOtaJson("RX_CFG", rxActiveCfg);
+    }
+  }
+  prevUsbDtr = curDtr;
+  // Watchdog chong treo USB-CDC TX: neu PC dang ket noi (DTR=1) ma hang doi TX tac > 6s -> tu reset mem!
+  if (curDtr && Serial.availableForWrite() == 0) {
+    if (usbJamSinceMs == 0) usbJamSinceMs = millis();
+    else if (millis() - usbJamSinceMs > 6000UL) NVIC_SystemReset();
+  } else {
+    usbJamSinceMs = 0;
+  }
+#endif
+
   uint32_t rxTimeoutMs = getRxTimeoutMs(curMode);
   // Nhap nhay LED PB2 bao trang thai module LoRa:
   //   - loraReady == true  : nhap nhay 1 s / lan (sang 150 ms)
@@ -812,15 +850,17 @@ void loop() {
     uint16_t remH = (uint16_t)(remMwh / pMw + 0.5f);
     uint16_t iMaX100 = (uint16_t)(iMa * 100.0f + 0.5f);
 #if USE_UART_LOG
-    Serial.print("# [F103 RX] NO_LORA | I="); Serial.print(iMa, 2);
-    Serial.print("mA ("); Serial.print(pMw, 1); Serial.print("mW) | Pin Legion5 con=");
-    Serial.print(remH); Serial.print("h ("); Serial.print(remH / 24.0f, 1); Serial.println("d)");
-    Serial.print("@LORA {\"ok\":false,\"err\":\"NO_LORA\",\"seq\":0,\"mode\":"); Serial.print(curMode);
-    Serial.print(",\"len\":0,\"rssi\":0,\"snr\":0,\"i_ma\":"); Serial.print(iMa, 2);
-    Serial.print(",\"p_mw\":"); Serial.print(pMw, 1);
-    Serial.print(",\"rem_h\":"); Serial.print(remH);
-    Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
-    Serial.println(",\"total\":0,\"valid\":0,\"lost\":0,\"rf_err\":0}");
+    if (usbTxOk()) {
+      Serial.print("# [F103 RX] NO_LORA | I="); Serial.print(iMa, 2);
+      Serial.print("mA ("); Serial.print(pMw, 1); Serial.print("mW) | Pin Legion5 con=");
+      Serial.print(remH); Serial.print("h ("); Serial.print(remH / 24.0f, 1); Serial.println("d)");
+      Serial.print("@LORA {\"ok\":false,\"err\":\"NO_LORA\",\"seq\":0,\"mode\":"); Serial.print(curMode);
+      Serial.print(",\"len\":0,\"rssi\":0,\"snr\":0,\"i_ma\":"); Serial.print(iMa, 2);
+      Serial.print(",\"p_mw\":"); Serial.print(pMw, 1);
+      Serial.print(",\"rem_h\":"); Serial.print(remH);
+      Serial.print(",\"bat_wh\":"); Serial.print(LEGION5_BAT_WH);
+      Serial.println(",\"total\":0,\"valid\":0,\"lost\":0,\"rf_err\":0}");
+    }
 #endif
 #if TFT_ENABLE
     char buf[48];
